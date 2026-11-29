@@ -356,14 +356,23 @@ async def connect_wifi(force=False, create_ap=True):
     return made_connection
 
 
+MAX_BOOT_CRASHES = 15
+SAFE_MODE = False
+
+
+def is_safe_mode() -> bool:
+    """Return True if check_crash_loop_rtc() halted boot into Safe Mode."""
+    return SAFE_MODE
+
+
 def check_crash_loop_rtc():
     """Prevents boot loops by tracking crashes in RTC memory (survives soft resets).
 
-    If the crash count exceeds 3, the device enters a Safe Mode infinite loop
+    If the crash count reaches MAX_BOOT_CRASHES (15), the device enters Safe Mode
     instead of booting, allowing USB recovery. To reset manually, power cycle
     the device.
     """
-    MAX_CRASHES = 3
+    global SAFE_MODE
     rtc = machine.RTC()
 
     # Read RTC memory (it returns bytes)
@@ -378,20 +387,28 @@ def check_crash_loop_rtc():
     logger.info(f"Boot count (RTC): {count}")
 
     # Check Safety Limit
-    if count >= MAX_CRASHES:
+    if count >= MAX_BOOT_CRASHES:
+        SAFE_MODE = True
         logger.error("!!! DETECTED CRASH LOOP (RTC) !!!")
         logger.error("Stopping boot process to protect device.")
         logger.info("Connect via WebREPL or Serial (Ctrl+C to bypass if stuck).")
         raise RuntimeError("SAFE MODE ACTIVATED: Boot halted due to crash loop.")
 
     # Increment and Save back to RTC (No flash write!)
+    SAFE_MODE = False
     rtc.memory(str(count + 1).encode())
 
 
 def mark_boot_successfull():
-    """Clear the crash counter"""
-    logger.info("System stable. Clearing RTC crash counter.")
-    machine.RTC().memory(b"")  # Clear the memory
+    """Clear the crash counter."""
+    global SAFE_MODE
+    rtc = machine.RTC()
+    prev = rtc.memory()
+    rtc.memory(b"0")
+    SAFE_MODE = False
+    logger.info(
+        f"System stable. Clearing RTC crash counter (was {prev!r} -> b'0')."
+    )
 
 
 @wrapper_esp32()

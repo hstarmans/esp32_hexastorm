@@ -1,3 +1,4 @@
+import asyncio
 import logging
 
 from hexastorm.fpga_host.micropython import ESP32Host
@@ -94,7 +95,7 @@ class Laserhead(ESP32Host, BaseLaserhead):
 
         laser0      -- True enables laser channel 0
         laser1      -- True enables laser channel 1
-        polygon     -- False enables polygon motor
+        polygon     -- True enables polygon motor (False = off)
         synchronize -- Enables photodiode synchronization
         singlefacet -- Enables single-facet mode
         """
@@ -227,6 +228,20 @@ class Laserhead(ESP32Host, BaseLaserhead):
             value (bool): True to enable synchronization, False to disable.
         """
         res = await super().synchronize(value)
+        if value and not res:
+            # ESP32Host.synchronize() only waits 2s, while FPGA spinup + stable lock >= 2.625s.
+            spinup_s = float(self.cfg.laser_timing.get("spinup_time", 1.5))
+            stable_s = float(self.cfg.laser_timing.get("stable_time", 1.125))
+            extra_s = max(3.0, spinup_s + stable_s + 1.5)
+            poll_steps = max(1, int(extra_s / 0.2))
+            for _ in range(poll_steps):
+                await asyncio.sleep(0.2)
+                st = await self.fpga_state
+                if st.get("synchronized"):
+                    res = True
+                    break
+                if st.get("error"):
+                    break
         if value and res:
             self.cur_facet_means = await self.measure_facet_means()
         else:

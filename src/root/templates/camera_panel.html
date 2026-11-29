@@ -1,14 +1,356 @@
 <!-- Collapsible Camera & Calibration Dashboard Panel -->
 <div class="card bg-dark border-secondary shadow-sm mb-4" id="cameraPanel" x-show="$store.machine.showCamera" x-cloak
     x-data="{
-         imgUrl: '',
-         currentBlobUrl: '',
+         hasImage: false,
+         hasDark: false,
+         subtractDark: false,
+         denoise: true,
+         darkLoading: false,
          autoRefresh: false,
          intervalId: null,
          refreshInterval: 5,
          loading: false,
          errorMsg: null,
          lastUpdated: 'Not yet captured',
+         zoom: 1,
+         boost: 1,
+         measureMode: false,
+         measurePts: [],
+         imgNaturalW: 1600,
+         imgNaturalH: 1200,
+         darkW: 0,
+         darkH: 0,
+         baseW: 586,
+         baseH: 440,
+         _rawPixels: null,
+         _darkPixels: null,
+         _dragStart: null,
+
+         updateBaseSize() {
+             const vp = this.$refs.camViewport;
+             const maxW = vp ? Math.max(240, vp.clientWidth - 20) : 640;
+             const maxH = 440;
+             const scale = Math.min(maxW / this.imgNaturalW, maxH / this.imgNaturalH);
+             this.baseW = Math.max(120, Math.round(this.imgNaturalW * scale));
+             this.baseH = Math.max(90, Math.round(this.imgNaturalH * scale));
+         },
+
+         setZoom(z, focusFx = null, focusFy = null) {
+             const vp = this.$refs.camViewport;
+             const prevW = this.baseW * this.zoom;
+             const prevH = this.baseH * this.zoom;
+             let fx = focusFx;
+             let fy = focusFy;
+             if ((fx === null || fy === null) && vp && prevW > 0 && prevH > 0) {
+                 fx = Math.min(1, Math.max(0, (vp.scrollLeft + vp.clientWidth / 2) / prevW));
+                 fy = Math.min(1, Math.max(0, (vp.scrollTop + vp.clientHeight / 2) / prevH));
+             }
+             this.zoom = z;
+             this.$nextTick(() => {
+                 if (!vp) return;
+                 if (z === 1) {
+                     vp.scrollLeft = 0;
+                     vp.scrollTop = 0;
+                 } else if (fx !== null && fy !== null) {
+                     const newW = this.baseW * z;
+                     const newH = this.baseH * z;
+                     vp.scrollLeft = Math.max(0, Math.round(fx * newW - vp.clientWidth / 2));
+                     vp.scrollTop = Math.max(0, Math.round(fy * newH - vp.clientHeight / 2));
+                 }
+             });
+         },
+
+         resetView() {
+             this.zoom = 1;
+             this.boost = 1;
+             this.$nextTick(() => {
+                 const vp = this.$refs.camViewport;
+                 if (vp) {
+                     vp.scrollLeft = 0;
+                     vp.scrollTop = 0;
+                 }
+             });
+         },
+
+         pixelPitchUm() {
+             return this.imgNaturalW >= 1200 ? 2.2 : 4.4;
+         },
+
+         startDrag(event) {
+             if (this.measureMode || this.zoom <= 1 || event.button !== 0) return;
+             const vp = this.$refs.camViewport;
+             if (!vp) return;
+             this._dragStart = {
+                 x: event.clientX,
+                 y: event.clientY,
+                 sl: vp.scrollLeft,
+                 st: vp.scrollTop,
+                 moved: false
+             };
+         },
+
+         onDrag(event) {
+             if (!this._dragStart) return;
+             const vp = this.$refs.camViewport;
+             if (!vp) return;
+             const dx = event.clientX - this._dragStart.x;
+             const dy = event.clientY - this._dragStart.y;
+             if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+                 this._dragStart.moved = true;
+             }
+             if (this._dragStart.moved) {
+                 vp.scrollLeft = this._dragStart.sl - dx;
+                 vp.scrollTop = this._dragStart.st - dy;
+             }
+         },
+
+         endDrag() {
+             if (this._dragStart && this._dragStart.moved) {
+                 setTimeout(() => { this._dragStart = null; }, 0);
+             } else {
+                 this._dragStart = null;
+             }
+         },
+
+         handleImageClick(event) {
+             if (this._dragStart && this._dragStart.moved) return;
+             const stage = this.$refs.camStage;
+             if (!stage) return;
+             const rect = stage.getBoundingClientRect();
+             if (!rect.width || !rect.height) return;
+             const fx = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+             const fy = Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height));
+             if (this.measureMode) {
+                 const pt = {
+                     fx,
+                     fy,
+                     xPx: fx * this.imgNaturalW,
+                     yPx: fy * this.imgNaturalH
+                 };
+                 this.measurePts = this.measurePts.length >= 2 ? [pt] : [...this.measurePts, pt];
+             } else if (this.zoom === 1) {
+                 this.setZoom(4, fx, fy);
+             }
+         },
+
+         measurementStats() {
+             if (this.measurePts.length !== 2) return null;
+             const [a, b] = this.measurePts;
+             const pitch = this.pixelPitchUm();
+             const dxUm = (b.xPx - a.xPx) * pitch;
+             const dyUm = (b.yPx - a.yPx) * pitch;
+             const distUm = Math.hypot(dxUm, dyUm);
+             return {
+                 dxUm: dxUm.toFixed(1),
+                 dyUm: dyUm.toFixed(1),
+                 distUm: distUm.toFixed(1),
+                 pass: distUm <= 30.0
+             };
+         },
+
+         _decodeBlobPixels(blob) {
+             return new Promise((resolve, reject) => {
+                 const url = URL.createObjectURL(blob);
+                 const img = new Image();
+                 img.onload = () => {
+                     const w = img.naturalWidth || 1600;
+                     const h = img.naturalHeight || 1200;
+                     const off = document.createElement('canvas');
+                     off.width = w;
+                     off.height = h;
+                     const ctx = off.getContext('2d');
+                     ctx.drawImage(img, 0, 0);
+                     const pixels = ctx.getImageData(0, 0, w, h).data;
+                     URL.revokeObjectURL(url);
+                     resolve({ w, h, pixels });
+                 };
+                 img.onerror = () => {
+                     URL.revokeObjectURL(url);
+                     reject(new Error('Failed to decode JPEG frame'));
+                 };
+                 img.src = url;
+             });
+         },
+
+         _estimateFloor(raw, dark, len) {
+             const histR = new Uint32Array(256);
+             const histG = new Uint32Array(256);
+             const histB = new Uint32Array(256);
+             let samples = 0;
+             for (let i = 0; i < len; i += 64) {
+                 let r = raw[i];
+                 let g = raw[i + 1];
+                 let b = raw[i + 2];
+                 if (dark) {
+                     const dr = dark[i];
+                     const dg = dark[i + 1];
+                     const db = dark[i + 2];
+                     const sr = dr > 12 ? dr + Math.ceil(dr * 0.12) + 4 : dr;
+                     const sg = dg > 12 ? dg + Math.ceil(dg * 0.12) + 4 : dg;
+                     const sb = db > 12 ? db + Math.ceil(db * 0.12) + 4 : db;
+                     r = r > sr ? r - sr : 0;
+                     g = g > sg ? g - sg : 0;
+                     b = b > sb ? b - sb : 0;
+                 }
+                 histR[r]++;
+                 histG[g]++;
+                 histB[b]++;
+                 samples++;
+             }
+             const target = Math.floor(samples * 0.96);
+             const pct = (hist) => {
+                 let acc = 0;
+                 for (let v = 0; v < 256; v++) {
+                     acc += hist[v];
+                     if (acc >= target) return v;
+                 }
+                 return 0;
+             };
+             const pad = dark ? 3 : 6;
+             return [pct(histR) + pad, pct(histG) + pad, pct(histB) + pad];
+         },
+
+         renderProcessed() {
+             const canvas = this.$refs.camCanvas;
+             const raw = this._rawPixels;
+             if (!canvas || !raw) return;
+             const w = this.imgNaturalW;
+             const h = this.imgNaturalH;
+             if (canvas.width !== w || canvas.height !== h) {
+                 canvas.width = w;
+                 canvas.height = h;
+             }
+             const ctx = canvas.getContext('2d');
+             const out = ctx.createImageData(w, h);
+             const dst = out.data;
+             const n = raw.length;
+             const useDark = this.subtractDark && this._darkPixels && this.darkW === w && this.darkH === h;
+             const dark = useDark ? this._darkPixels : null;
+             const [fr, fg, fb] = this.denoise ? this._estimateFloor(raw, dark, n) : [0, 0, 0];
+
+             for (let i = 0; i < n; i += 4) {
+                 let r = raw[i];
+                 let g = raw[i + 1];
+                 let b = raw[i + 2];
+                 if (dark) {
+                     const dr = dark[i];
+                     const dg = dark[i + 1];
+                     const db = dark[i + 2];
+                     const sr = dr > 12 ? dr + Math.ceil(dr * 0.12) + 4 : dr;
+                     const sg = dg > 12 ? dg + Math.ceil(dg * 0.12) + 4 : dg;
+                     const sb = db > 12 ? db + Math.ceil(db * 0.12) + 4 : db;
+                     r = r > sr ? r - sr : 0;
+                     g = g > sg ? g - sg : 0;
+                     b = b > sb ? b - sb : 0;
+                 }
+                 if (this.denoise) {
+                     r = r > fr ? r - fr : 0;
+                     g = g > fg ? g - fg : 0;
+                     b = b > fb ? b - fb : 0;
+                 }
+                 dst[i] = r;
+                 dst[i + 1] = g;
+                 dst[i + 2] = b;
+                 dst[i + 3] = 255;
+             }
+
+             if (this.denoise) {
+                 const rowBytes = w * 4;
+                 const isHaloMagenta = (off) =>
+                     (raw[off] - raw[off + 1]) > 20 && (raw[off + 2] - raw[off + 1]) > 20;
+                 for (let y = 0; y < h; y++) {
+                     const rowOff = y * rowBytes;
+                     const inY = y >= 3 && y < h - 3;
+                     for (let x = 0; x < w; x++) {
+                         const i = rowOff + x * 4;
+                         const r = dst[i];
+                         const g = dst[i + 1];
+                         const b = dst[i + 2];
+                         if (r > 210 && g > 160 && b > 210 && inY && x >= 3 && x < w - 3) {
+                             if (
+                                 isHaloMagenta(i - 12) ||
+                                 isHaloMagenta(i + 12) ||
+                                 isHaloMagenta(i - rowBytes * 3) ||
+                                 isHaloMagenta(i + rowBytes * 3)
+                             ) {
+                                 dst[i] = 255;
+                                 dst[i + 1] = 0;
+                                 dst[i + 2] = 255;
+                                 continue;
+                             }
+                         }
+                         const rUv = r > g ? r - g : 0;
+                         const bUv = b > g ? b - g : 0;
+                         const mn = rUv < bUv ? rUv : bUv;
+                         const mx = rUv > bUv ? rUv : bUv;
+                         if (mn >= 5 && mn * 5 >= mx) {
+                             dst[i] = rUv;
+                             dst[i + 1] = 0;
+                             dst[i + 2] = bUv;
+                         } else {
+                             dst[i] = 0;
+                             dst[i + 1] = 0;
+                             dst[i + 2] = 0;
+                         }
+                     }
+                 }
+             }
+
+             if (this.boost > 1) {
+                 const gain = this.boost;
+                 for (let i = 0; i < n; i += 4) {
+                     const r = dst[i] * gain;
+                     const g = dst[i + 1] * gain;
+                     const b = dst[i + 2] * gain;
+                     dst[i] = r > 255 ? 255 : r;
+                     dst[i + 1] = g > 255 ? 255 : g;
+                     dst[i + 2] = b > 255 ? 255 : b;
+                 }
+             }
+             ctx.putImageData(out, 0, 0);
+         },
+
+         async captureDark() {
+             if (this.loading || this.darkLoading || $store.machine.calibration?.task?.running) return;
+             this.darkLoading = true;
+             this.errorMsg = null;
+             try {
+                 const fetchOne = async (idx) => {
+                     const res = await fetch('/api/camera/snapshot?dark=1&i=' + idx + '&t=' + Date.now());
+                     if (!res.ok) {
+                         const txt = await res.text();
+                         throw new Error(txt || ('Dark capture error (HTTP ' + res.status + ')'));
+                     }
+                     const blob = await res.blob();
+                     return this._decodeBlobPixels(blob);
+                 };
+                 const d1 = await fetchOne(0);
+                 const d2 = await fetchOne(1);
+                 let combined = d2.pixels;
+                 if (d1.w === d2.w && d1.h === d2.h && d1.pixels.length === d2.pixels.length) {
+                     const len = d2.pixels.length;
+                     combined = new Uint8ClampedArray(len);
+                     for (let i = 0; i < len; i += 4) {
+                         combined[i] = d1.pixels[i] > d2.pixels[i] ? d1.pixels[i] : d2.pixels[i];
+                         combined[i + 1] = d1.pixels[i + 1] > d2.pixels[i + 1] ? d1.pixels[i + 1] : d2.pixels[i + 1];
+                         combined[i + 2] = d1.pixels[i + 2] > d2.pixels[i + 2] ? d1.pixels[i + 2] : d2.pixels[i + 2];
+                         combined[i + 3] = 255;
+                     }
+                 }
+                 this._darkPixels = combined;
+                 this.darkW = d2.w;
+                 this.darkH = d2.h;
+                 this.hasDark = true;
+                 this.subtractDark = true;
+                 if (this.hasImage) {
+                     this.$nextTick(() => this.renderProcessed());
+                 }
+             } catch (err) {
+                 this.errorMsg = 'Dark frame error: ' + (err.message || 'Could not reach server');
+             } finally {
+                 this.darkLoading = false;
+             }
+         },
 
          async refresh() {
              if (this.loading || $store.machine.calibration?.task?.running) return;
@@ -22,13 +364,15 @@
                      return;
                  }
                  const blob = await res.blob();
-                 if (this.currentBlobUrl) {
-                     URL.revokeObjectURL(this.currentBlobUrl);
-                 }
-                 this.currentBlobUrl = URL.createObjectURL(blob);
-                 this.imgUrl = this.currentBlobUrl;
+                 const decoded = await this._decodeBlobPixels(blob);
+                 this.imgNaturalW = decoded.w;
+                 this.imgNaturalH = decoded.h;
+                 this._rawPixels = decoded.pixels;
+                 this.hasImage = true;
+                 this.updateBaseSize();
                  const now = new Date();
                  this.lastUpdated = now.toLocaleTimeString();
+                 this.$nextTick(() => this.renderProcessed());
              } catch (err) {
                  this.errorMsg = 'Connection error: ' + (err.message || 'Could not reach server');
              } finally {
@@ -67,7 +411,7 @@
              }
          }
      }"
-    x-init='$watch("$store.machine.showCamera", val => { if (val && !imgUrl) refresh(); }); if ($store.machine.showCamera) refresh();'>
+    x-init='$watch("$store.machine.showCamera", val => { if (val && !hasImage) refresh(); }); if ($store.machine.showCamera) refresh();'>
 
     <!-- Card Header with Close button -->
     <div class="card-header border-secondary d-flex justify-content-between align-items-center py-2">
@@ -99,8 +443,10 @@
         <div class="row g-3">
             <!-- Left Column: Camera Live Feed & Stream Controls -->
             <div class="col-12 col-lg-8">
-                <div class="bg-black rounded border border-secondary p-2 d-flex flex-column align-items-center justify-content-center position-relative"
-                    style="min-height: 340px; max-height: 480px; overflow: hidden;">
+                <div x-ref="camViewport"
+                    class="bg-black rounded border border-secondary p-2 position-relative"
+                    style="min-height: 340px; max-height: 480px; overflow: auto;"
+                    @mousemove="onDrag($event)" @mouseup="endDrag()" @mouseleave="endDrag()">
 
                     <!-- Hardware / Connection Error Alert -->
                     <template x-if="errorMsg">
@@ -114,19 +460,118 @@
                         </div>
                     </template>
 
-                    <!-- Camera Image Display -->
-                    <template x-if="imgUrl && !errorMsg">
-                        <img :src="imgUrl" class="img-fluid rounded border border-secondary shadow-sm" alt="Camera Feed"
-                            style="max-height: 440px; width: 100%; object-fit: contain;">
+                    <!-- Camera Canvas Display (Scrollable & Pannable) -->
+                    <template x-if="hasImage && !errorMsg">
+                        <div x-ref="camStage"
+                            class="position-relative rounded border border-secondary shadow-sm user-select-none"
+                            :style="`width: ${Math.round(baseW * zoom)}px; height: ${Math.round(baseH * zoom)}px; margin: 0 auto; cursor: ${measureMode ? 'crosshair' : (zoom > 1 ? 'grab' : 'zoom-in')};`"
+                            @mousedown.prevent="startDrag($event)"
+                            @click="handleImageClick($event)">
+                            <canvas x-ref="camCanvas" class="d-block rounded"
+                                :style="`width: 100%; height: 100%; image-rendering: ${zoom > 1 ? 'pixelated' : 'auto'};`"></canvas>
+                            <template x-if="measurePts.length === 2">
+                                <svg class="position-absolute top-0 start-0 w-100 h-100 pe-none" viewBox="0 0 100 100"
+                                    preserveAspectRatio="none">
+                                    <line :x1="measurePts[0].fx * 100" :y1="measurePts[0].fy * 100"
+                                        :x2="measurePts[1].fx * 100" :y2="measurePts[1].fy * 100"
+                                        stroke="#0dcaf0" stroke-width="0.4" stroke-dasharray="1,1" />
+                                </svg>
+                            </template>
+                            <template x-for="(pt, idx) in measurePts" :key="idx">
+                                <div class="position-absolute pe-none rounded-circle border border-info bg-info bg-opacity-25"
+                                    :style="`left: ${pt.fx * 100}%; top: ${pt.fy * 100}%; width: 12px; height: 12px; transform: translate(-50%, -50%);`">
+                                </div>
+                            </template>
+                        </div>
                     </template>
 
                     <!-- Placeholder before first capture -->
-                    <template x-if="!imgUrl && !errorMsg">
+                    <template x-if="!hasImage && !errorMsg">
                         <div class="text-secondary py-5 text-center">
                             <i class="bi bi-camera fs-1 d-block mb-2 opacity-50"></i>
                             <span class="small">Click "Capture Now" or enable "Auto (10s)" to load image</span>
                         </div>
                     </template>
+                </div>
+
+                <!-- Inspect Toolbar: Zoom, Gain Boost, Denoise, Dark Sub & µm Measurement -->
+                <div class="d-flex justify-content-between align-items-center mt-2 px-1 flex-wrap gap-2">
+                    <div class="d-flex align-items-center flex-wrap gap-2">
+                        <div class="btn-group btn-group-sm" role="group" aria-label="Zoom">
+                            <span class="input-group-text bg-dark text-secondary border-secondary py-0 px-2"
+                                style="font-size: 0.72rem;">Zoom</span>
+                            <template x-for="z in [1, 2, 4, 8]" :key="z">
+                                <button type="button" class="btn btn-sm py-0 px-2"
+                                    :class="zoom === z ? 'btn-info text-dark fw-bold' : 'btn-outline-secondary'"
+                                    @click="setZoom(z)" x-text="z + '×'"></button>
+                            </template>
+                        </div>
+
+                        <div class="btn-group btn-group-sm" role="group" aria-label="Gain Boost">
+                            <span class="input-group-text bg-dark text-secondary border-secondary py-0 px-2"
+                                style="font-size: 0.72rem;">Boost</span>
+                            <template x-for="b in [1, 3, 6]" :key="b">
+                                <button type="button" class="btn btn-sm py-0 px-2"
+                                    :class="boost === b ? 'btn-warning text-dark fw-bold' : 'btn-outline-secondary'"
+                                    @click="boost = b; renderProcessed();" x-text="b + '×'"></button>
+                            </template>
+                        </div>
+
+                        <button type="button" class="btn btn-sm py-0 px-2"
+                            :class="denoise ? 'btn-success' : 'btn-outline-secondary'"
+                            @click="denoise = !denoise; renderProcessed();"
+                            title="Suppress green ambient, white dead pixels &amp; stray single-channel hotpixels (405 nm UV filter)">
+                            Denoise
+                        </button>
+
+                        <div class="btn-group btn-group-sm" role="group" aria-label="Dark Frame">
+                            <button type="button" class="btn btn-sm btn-outline-secondary py-0 px-2"
+                                :disabled="loading || darkLoading || $store.machine.calibration?.task?.running"
+                                @click="captureDark()"
+                                title="Capture 2-frame max dark reference (laser off)">
+                                <span class="spinner-border spinner-border-sm me-1" role="status"
+                                    x-show="darkLoading" style="width: 0.7rem; height: 0.7rem;"></span>
+                                Capture Dark
+                            </button>
+                            <template x-if="hasDark">
+                                <button type="button" class="btn btn-sm py-0 px-2"
+                                    :class="subtractDark ? 'btn-info text-dark fw-bold' : 'btn-outline-secondary'"
+                                    @click="subtractDark = !subtractDark; renderProcessed();"
+                                    title="Toggle dark frame subtraction">
+                                    Dark Sub
+                                </button>
+                            </template>
+                        </div>
+
+                        <button type="button" class="btn btn-sm py-0 px-2"
+                            :class="measureMode ? 'btn-info text-dark fw-bold' : 'btn-outline-secondary'"
+                            @click="measureMode = !measureMode; if (!measureMode) measurePts = [];"
+                            title="Click 2 dots on the image to measure spacing in µm">
+                            <i class="bi bi-rulers me-1"></i>Measure µm
+                        </button>
+
+                        <template x-if="zoom > 1 || boost > 1 || measurePts.length > 0">
+                            <button type="button" class="btn btn-sm btn-outline-secondary py-0 px-2"
+                                @click="resetView(); measurePts = []; renderProcessed();" title="Reset view &amp; markers">
+                                Reset
+                            </button>
+                        </template>
+                    </div>
+
+                    <div class="small font-monospace">
+                        <template x-if="measurementStats()">
+                            <span class="badge border"
+                                :class="measurementStats().pass ? 'bg-success bg-opacity-25 text-success border-success' : 'bg-danger bg-opacity-25 text-danger border-danger'">
+                                Δx <span x-text="measurementStats().dxUm"></span> µm |
+                                Δy <span x-text="measurementStats().dyUm"></span> µm |
+                                d = <span x-text="measurementStats().distUm"></span> µm
+                            </span>
+                        </template>
+                        <template x-if="!measurementStats()">
+                            <span class="text-secondary" style="font-size: 0.72rem;"
+                                x-text="measureMode ? (measurePts.length === 0 ? 'Click 1st dot...' : 'Click 2nd dot...') : (zoom > 1 ? 'Drag or scroll to pan' : 'Click image to zoom 4×')"></span>
+                        </template>
+                    </div>
                 </div>
 
                 <!-- Feed Controls Bar -->

@@ -29,9 +29,10 @@ from .calibration import (
     start_calibration_status,
     update_custom_facets,
 )
-from .camera import camera
+# Initialize laserhead (ESP32Host I2C0 on pins 17/18) before camera so esp32-camera SCCB keeps I2C0.
 from .constants import CONFIG, CONFIG_FILE, NVS_FILE, update_config
 from .laserhead import laserhead
+from .camera import camera
 
 logger = logging.getLogger(__name__)
 
@@ -739,7 +740,10 @@ async def camera_snapshot(request, session):
             headers={"Content-Type": "text/plain"},
         )
 
-    jpeg_data = await capture_jpeg_with_preview(laserhead, camera)
+    if request.args.get("dark") in ("1", "true", "yes"):
+        jpeg_data = camera.capture()
+    else:
+        jpeg_data = await capture_jpeg_with_preview(laserhead, camera)
     if not jpeg_data:
         err_msg = camera.last_error or "Camera hardware capture failed"
         return Response(

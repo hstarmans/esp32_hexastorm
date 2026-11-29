@@ -222,7 +222,9 @@ def test_docker_and_ci_files_exist_and_align():
 
     df_text = dockerfile.read_text()
     for token in (
-        "espressif/idf:v5.5.2",
+        "IDF_VERSION=v5.5.2",
+        "xtensa-esp-elf",
+        "esp32s3",
         "v1.28.0",
         "freezefs",
         "pyclean",

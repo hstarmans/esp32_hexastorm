@@ -26,7 +26,7 @@ flowchart TD
     OTA -.->|"HTTPS OTA (micropython.bin)"| GH["GitHub Releases (CI Docker Build)"]
 ```
 
-* **Coordinate Persistence & Crash Protection:** Machine (`mpos`) and workspace offset (`woff`) coordinates are persisted in ESP32 NVS in micrometers via `SafeNVS` (`nvs_mock.json` on PC). Boot crashes are tracked in RTC memory (`bootlib.check_crash_loop_rtc()`), entering safe mode after repeated failures and clearing the counter after 5 seconds of stable uptime (`_mark_boot_stable()`).
+* **Coordinate Persistence & Crash Protection:** Machine (`mpos`) and workspace offset (`woff`) coordinates are persisted in ESP32 NVS in micrometers via `SafeNVS` (`nvs_mock.json` on PC). Boot crashes are tracked in RTC memory (`bootlib.check_crash_loop_rtc()`), entering safe mode after 5 consecutive failures and clearing the counter after 30 seconds of stable uptime (`_mark_boot_stable()`).
 * **Timing Split on FPGA:** Laser exposures run at `24 MHz` (photodiode-locked scanline events + Sigma-Delta PDM), while coordinated homing, positioning, and CNC G-code moves run on the `1 MHz` forward-difference stepper engine.
 * **Clean Dependency Separation:** Application code lives in `src/`, pure-Python vendored MicroPython libraries live in `vendor/` (documented in `vendor/VERSIONS.md`), C/submodule repositories live in `deps/`, the ESP32-S3 MicroPython board definition lives out-of-tree in `boards/HEXASTORM_S3/`, and reproducible firmware compilation runs inside Docker (`Dockerfile`) and GitHub Actions (`.github/workflows/ci.yml`).
 
@@ -59,7 +59,7 @@ The **Camera & Calibration** panel (`camera_panel.html`, `src/control/calibratio
 
 | Path                                                    | Purpose                                                                                                                                                   |
 | :------------------------------------------------------ | :-------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [Dockerfile](Dockerfile), [docker/](docker/)              | Reproducible builder container (`espressif/idf:v5.5.2` + MicroPython `v1.28.0` + `mpy-cross`)                                                       |
+| [Dockerfile](Dockerfile), [docker/](docker/)              | Reproducible slim builder container (`ubuntu:24.04` + ESP-IDF `v5.5.2` `esp32s3`-only + MicroPython `v1.28.0` + `mpy-cross`)                       |
 | [.github/workflows/ci.yml](.github/workflows/ci.yml)     | Automated `pytest`/`ruff`/`pyrefly` checks, Docker firmware CI builds, and CalVer-tagged OTA releases                                                  |
 | [boards/HEXASTORM_S3/](boards/HEXASTORM_S3/)             | Out-of-tree MicroPython board definition (`mpconfigboard.h`, 32 MiB OTA partitions, `esp32-camera` component)                                         |
 | [deps/](deps/)                                           | Git submodules (`hexastorm`, `micropython-ulab`, `micropython-camera-API`, `esp32-camera`) — no local symlinks                                   |

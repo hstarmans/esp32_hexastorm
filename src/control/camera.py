@@ -136,8 +136,21 @@ class CameraController:
         if fb_count is not None:
             kwargs["fb_count"] = fb_count
 
-        if hasattr(self.cam, "reconfigure"):
-            self.cam.reconfigure(**kwargs)
+        if self.cam is not None and hasattr(self.cam, "reconfigure"):
+            try:
+                self.cam.reconfigure(**kwargs)
+            except ValueError as exc:
+                logger.warning(
+                    f"Camera reconfigure failed ({exc}); reinitializing camera sensor..."
+                )
+                try:
+                    self.cam.deinit()
+                except Exception:  # noqa: BLE001, S110
+                    pass
+                self.cam = None
+                self.init_camera()
+                if self.cam is not None and hasattr(self.cam, "reconfigure"):
+                    self.cam.reconfigure(**kwargs)
 
         if frame_size is not None:
             self.current_frame_size = frame_size
@@ -212,8 +225,10 @@ class CameraController:
         (1600x1200), a full 1200-row frame integrates over ~200 ms (approx. 6 lines
         per ms). We map ms linearly to aec_value clamped to [0, 1200].
 
-        Additionally, all automatic DSP routines (AEC, AGC, AWB, BPC, WPC) are
-        strictly disabled to prevent beam blowout, color distortion, or spot removal.
+        Additionally, all automatic exposure/gain/white-balance DSP routines
+        (AEC, AGC, AWB) are disabled to prevent beam blowout or color drift,
+        while hardware Black/White Pixel Cancellation (BPC, WPC) is enabled to
+        suppress single-pixel sensor defects before JPEG compression.
 
         :param ms: Desired exposure integration time in milliseconds (e.g. 5, 50, 200).
         """
@@ -242,12 +257,12 @@ class CameraController:
         self.cam.whitebal = False
         self.cam.awb_gain = False
 
-        # 4. Disable DSP filters (BPC / WPC)
-        self.cam.bpc = False
-        self.cam.wpc = False
+        # 4. Enable hardware dead/hot-pixel cancellation (BPC / WPC)
+        self.cam.bpc = True
+        self.cam.wpc = True
 
         logger.info(
-            f"Camera optical registers applied: exposure={self.exposure_ms}ms (aec={aec}), AEC/AGC/AWB=OFF"
+            f"Camera optical registers applied: exposure={self.exposure_ms}ms (aec={aec}), AEC/AGC/AWB=OFF, BPC/WPC=ON"
         )
 
     def init_camera(self):

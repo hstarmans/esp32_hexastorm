@@ -14,6 +14,7 @@ from control.laserhead import laserhead as lh
 from control.webapp import app
 
 logger = logging.getLogger(__name__)
+BOOT_STABLE_DELAY_S = 20
 
 
 async def network_manager():
@@ -63,7 +64,7 @@ async def main():
         tasks.append(asyncio.create_task(app.start_server(port=5000, debug=False)))
 
     async def _mark_boot_stable():
-        await asyncio.sleep(5)
+        await asyncio.sleep(BOOT_STABLE_DELAY_S)
         bootlib.mark_boot_successfull()
 
     tasks.append(asyncio.create_task(_mark_boot_stable()))
@@ -71,9 +72,14 @@ async def main():
 
 
 if constants.ESP32:
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        logger.error("Keyboard interrupt")
-    except Exception as e:  # noqa: BLE001
-        logger.error(f"Unexpected error: {e}")
+    if bootlib.is_safe_mode():
+        logger.error(
+            "SAFE MODE active: skipping main.py startup for USB REPL recovery."
+        )
+    else:
+        try:
+            asyncio.run(main())
+        except KeyboardInterrupt:
+            logger.error("Keyboard interrupt")
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"Unexpected error: {e}")

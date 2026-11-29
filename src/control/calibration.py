@@ -88,10 +88,15 @@ class CalibrationCancelled(Exception):
     """Raised when an operator cancels an active calibration task."""
 
 
+# Thresholds tuned on live OV2640 SVGA grayscale captures to reject 2x2 sensor hotpixel noise (~9.9 um, peak ~30..49)
+VISIBILITY_MIN_PEAK = 55
+CALIBRATION_MIN_DIAMETER_UM = 12.0
+VISIBILITY_MIN_DIAMETER_UM = CALIBRATION_MIN_DIAMETER_UM
+VISIBILITY_PROBE_HALF_WIDTH_PX = 1
+
 # Global state for "Preview Dots" / "Show Bounds" preview
 _bounds_active = False
 _preview_facet = 0  # Default to Facet 0 (F1), or None for all 4 facets
-_bounds_feeder_task = None
 _fpga_calib_lock = asyncio.Lock()
 
 # Global state for non-blocking calibration observability & cancellation
@@ -316,11 +321,80 @@ def _median_list(values: "list[float]") -> float:
     return float(s[mid]) if n % 2 == 1 else 0.5 * (float(s[mid - 1]) + float(s[mid]))
 
 
+async def _start_scanhead_sync(laserhead) -> None:
+    """Spin up polygon motor and establish FPGA photodiode synchronization."""
+    if not constants.ESP32:
+        return
+    synced = await laserhead.synchronize(True)
+    if synced is False:
+        raise RuntimeError(
+            "Laser synchronization failed: photodiode lock could not be established."
+        )
+    await laserhead.enable_comp(
+        laser0=False, laser1=False, polygon=False, synchronize=True
+    )
+
+
+async def _stop_scanhead(laserhead, flush_fifo: bool = False) -> None:
+    """Disable photodiode synchronization, lasers, and polygon motor on ESP32."""
+    if not constants.ESP32:
+        return
+    try:
+        if flush_fifo and hasattr(laserhead, "flush"):
+            try:
+                laserhead.flush()
+            except Exception:  # noqa: BLE001, S110
+                pass
+        await laserhead.synchronize(False)
+        await laserhead.enable_comp(
+            laser0=False, laser1=False, polygon=False, synchronize=False
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"Failed to stop scanhead cleanly: {exc}")
+        if hasattr(laserhead, "flush"):
+            try:
+                laserhead.flush()
+            except Exception:  # noqa: BLE001, S110
+                pass
+
+
+def _longest_contiguous_run(
+    ordered_pixels: "list[int]", probed: "dict[int, bool]"
+) -> "list[int]":
+    """Return the longest contiguous run of True entries along ``ordered_pixels``."""
+    best: "list[int]" = []
+    cur: "list[int]" = []
+    for px in ordered_pixels:
+        if probed.get(px):
+            cur.append(px)
+            if len(cur) > len(best):
+                best = list(cur)
+        else:
+            cur = []
+    return best
+
+
 def _capture_dark_frame(camera) -> "tuple[Any, int]":
     """Capture a baseline dark frame and measure sensor acquisition duration in ms."""
-    t0 = _ticks_ms()
     if constants.ESP32:
+        try:
+            from ulab import numpy as np
+        except ImportError:
+            import numpy as np
+
+        # Discard an extra settle frame right after SVGA/GRAYSCALE mode switch.
         camera.discard_frame()
+        t0 = _ticks_ms()
+        camera.discard_frame()
+        d1 = camera.capture_grayscale_array()
+        capture_ms = max(0, _ticks_diff(_ticks_ms(), t0))
+        d2 = camera.capture_grayscale_array()
+        frame = np.maximum(d1, d2)
+        del d1, d2
+        gc.collect()
+        return frame, capture_ms
+
+    t0 = _ticks_ms()
     frame = camera.capture_grayscale_array()
     capture_ms = max(0, _ticks_diff(_ticks_ms(), t0))
     return frame, capture_ms
@@ -356,15 +430,25 @@ async def project_and_capture_facet(
             reps = _calc_exposure_reps(
                 laserhead, measured_capture_ms=measured_capture_ms
             )
-            await _send_events(
-                laserhead, events, steps_line=0, repetitions=reps, facet=true_facet
-            )
-            t0 = _ticks_ms()
-            camera.discard_frame()
-            frame = camera.capture_grayscale_array()
-            capture_ms = max(0, _ticks_diff(_ticks_ms(), t0))
-            await _send_events(laserhead, None)
-            await laserhead.wait_fifo_empty()
+            try:
+                await _send_events(
+                    laserhead, events, steps_line=0, repetitions=reps, facet=true_facet
+                )
+                t0 = _ticks_ms()
+                camera.discard_frame()
+                frame = camera.capture_grayscale_array()
+                capture_ms = max(0, _ticks_diff(_ticks_ms(), t0))
+                await _send_events(laserhead, None)
+                await laserhead.wait_fifo_empty()
+                # Clear any trailing frame exposed while the FIFO finished draining.
+                camera.discard_frame()
+            except Exception:
+                if hasattr(laserhead, "flush"):
+                    try:
+                        laserhead.flush()
+                    except Exception:  # noqa: BLE001, S110
+                        pass
+                raise
         else:
             reps = 3
             await _send_events(
@@ -430,11 +514,7 @@ async def run_scan_visibility(
 
     try:
         await _disable_preview_if_active(laserhead)
-        if constants.ESP32:
-            await laserhead.synchronize(True)
-            await laserhead.enable_comp(
-                laser0=False, laser1=False, polygon=False, synchronize=True
-            )
+        await _start_scanhead_sync(laserhead)
 
         with camera.analysis_mode(
             frame_size=FrameSize.SVGA, pixel_format=PixelFormat.GRAYSCALE
@@ -453,10 +533,12 @@ async def run_scan_visibility(
                 if px in probed:
                     return probed[px]
                 _check_cancelled()
-                t_start = (px * curve.total_ticks) // max(1, scan_len)
+                px_lo = max(0, px - VISIBILITY_PROBE_HALF_WIDTH_PX)
+                px_hi = min(scan_len - 1, px + VISIBILITY_PROBE_HALF_WIDTH_PX)
+                t_start = (px_lo * curve.total_ticks) // max(1, scan_len)
                 t_end = min(
                     curve.total_ticks,
-                    ((px + 1) * curve.total_ticks) // max(1, scan_len),
+                    ((px_hi + 1) * curve.total_ticks) // max(1, scan_len),
                 )
                 events = [(t_start, 255)]
                 if t_end < curve.total_ticks:
@@ -471,14 +553,25 @@ async def run_scan_visibility(
                     measured_capture_ms=avg_capture_ms,
                     timing_out=t_info,
                 )
-                dots, metrics = get_dots_ulab(frame, dark_frame=dark_frame)
-                is_vis = dots.shape[0] > 0 or metrics["peak_intensity"] >= 40
+                dots, metrics = get_dots_ulab(
+                    frame,
+                    dark_frame=dark_frame,
+                    min_diameter_um=VISIBILITY_MIN_DIAMETER_UM,
+                )
+                peak = int(metrics["peak_intensity"])
+                is_vis = peak >= VISIBILITY_MIN_PEAK and (
+                    dots.shape[0] > 0 or peak >= 80
+                )
                 probed[px] = is_vis
 
                 cap_ms = int(t_info.get("capture_ms", 0))
                 captures += 1
                 capture_ms_sum += cap_ms
                 avg_capture_ms = capture_ms_sum / captures
+                logger.info(
+                    f"Scan Visibility px={px}: vis={is_vis}, dots={dots.shape[0]}, "
+                    f"peak={peak}, size_um={metrics['mean_spot_size_um']:.1f}, cap_ms={cap_ms}"
+                )
                 del frame
                 gc.collect()
 
@@ -503,15 +596,18 @@ async def run_scan_visibility(
                     await progress_callback(pct, px)
                 return is_vis
 
+            bounds = None
             if use_fast:
                 for px in coarse_pixels:
                     await _probe_px(px, "coarse_scan")
 
-                vis_coarse = [px for px in coarse_pixels if probed.get(px)]
+                vis_run = _longest_contiguous_run(coarse_pixels, probed)
                 refine_tol = max(4, step // 2)
-                if vis_coarse:
-                    first_vis = min(vis_coarse)
-                    last_vis = max(vis_coarse)
+                if vis_run:
+                    first_vis = vis_run[0]
+                    last_vis = vis_run[-1]
+                    refined_left = first_vis
+                    refined_right = last_vis
 
                     # Refine left boundary between last dark probe < first_vis and first_vis
                     dark_left = [
@@ -530,6 +626,7 @@ async def run_scan_visibility(
                                 hi = mid
                             else:
                                 lo = mid
+                        refined_left = hi
 
                     # Refine right boundary between last_vis and first dark probe > last_vis
                     dark_right = [
@@ -548,17 +645,20 @@ async def run_scan_visibility(
                                 lo = mid
                             else:
                                 hi = mid
+                        refined_right = lo
+
+                    bounds = [refined_left, refined_right]
             else:
                 for px in linear_pixels:
                     await _probe_px(px, "linear_scan")
+                vis_run = _longest_contiguous_run(linear_pixels, probed)
+                if vis_run:
+                    bounds = [vis_run[0], vis_run[-1]]
 
-        visible_indices = [px for px, is_vis in probed.items() if is_vis]
-        if visible_indices:
-            bounds = [min(visible_indices), max(visible_indices)]
+        if bounds:
             visible_count = bounds[1] - bounds[0] + 1
             percentage = round((visible_count / scan_len) * 100, 1)
         else:
-            bounds = None
             visible_count = 0
             percentage = 0.0
 
@@ -608,6 +708,7 @@ async def run_scan_visibility(
             )
         raise
     finally:
+        await _stop_scanhead(laserhead)
         _set_mock_camera(mock_laser_events=None, mock_laser_pattern=None)
 
 
@@ -645,11 +746,7 @@ async def run_facet_calibration(
 
     try:
         await _disable_preview_if_active(laserhead)
-        if constants.ESP32:
-            await laserhead.synchronize(True)
-            await laserhead.enable_comp(
-                laser0=False, laser1=False, polygon=False, synchronize=True
-            )
+        await _start_scanhead_sync(laserhead)
 
         with camera.analysis_mode(
             frame_size=FrameSize.SVGA, pixel_format=PixelFormat.GRAYSCALE
@@ -676,7 +773,10 @@ async def run_facet_calibration(
                         timing_out=t_info,
                     )
                     dots, metrics = get_dots_ulab(
-                        frame, dark_frame=dark_frame, pixelsize=SVGA_PIXEL_SIZE_UM
+                        frame,
+                        dark_frame=dark_frame,
+                        pixelsize=SVGA_PIXEL_SIZE_UM,
+                        min_diameter_um=CALIBRATION_MIN_DIAMETER_UM,
                     )
                     del frame
                     gc.collect()
@@ -796,6 +896,7 @@ async def run_facet_calibration(
             )
         raise
     finally:
+        await _stop_scanhead(laserhead)
         _set_mock_camera(mock_laser_events=None, mock_laser_pattern=None)
 
 
@@ -841,11 +942,7 @@ async def run_pattern_error(
 
     try:
         await _disable_preview_if_active(laserhead)
-        if constants.ESP32:
-            await laserhead.synchronize(True)
-            await laserhead.enable_comp(
-                laser0=False, laser1=False, polygon=False, synchronize=True
-            )
+        await _start_scanhead_sync(laserhead)
 
         with camera.analysis_mode(
             frame_size=FrameSize.SVGA, pixel_format=PixelFormat.GRAYSCALE
@@ -890,7 +987,10 @@ async def run_pattern_error(
                         timing_out=t_info,
                     )
                     dots, metrics = get_dots_ulab(
-                        frame, dark_frame=dark_frame, pixelsize=SVGA_PIXEL_SIZE_UM
+                        frame,
+                        dark_frame=dark_frame,
+                        pixelsize=SVGA_PIXEL_SIZE_UM,
+                        min_diameter_um=CALIBRATION_MIN_DIAMETER_UM,
                     )
                     del frame
                     gc.collect()
@@ -1030,6 +1130,7 @@ async def run_pattern_error(
                             stacked_frame,
                             dark_frame=None,
                             pixelsize=SVGA_PIXEL_SIZE_UM,
+                            min_diameter_um=CALIBRATION_MIN_DIAMETER_UM,
                             max_diameter_um=320.0,
                         )
                         if dots.shape[0] < 2:
@@ -1268,6 +1369,7 @@ async def run_pattern_error(
             )
         raise
     finally:
+        await _stop_scanhead(laserhead)
         _set_mock_camera(mock_laser_events=None, mock_laser_pattern=None)
 
 
@@ -1337,36 +1439,6 @@ def update_custom_facets(
     }
 
 
-async def _bounds_hardware_feeder(
-    laserhead, events: "list[tuple[int, int]]", facet: "int | None" = None
-):
-    """ESP32 background task feeding FPGA FIFO while Preview Dots is active."""
-    try:
-        async with _fpga_calib_lock:
-            await laserhead.synchronize(True)
-            await laserhead.enable_comp(
-                laser0=False, laser1=False, polygon=False, synchronize=True
-            )
-            true_facet = (await laserhead.remap(facet)) if facet is not None else None
-        while _bounds_active:
-            async with _fpga_calib_lock:
-                await _send_events(
-                    laserhead, events, steps_line=0, repetitions=12, facet=true_facet
-                )
-            await asyncio.sleep(0.15)
-    except asyncio.CancelledError:
-        pass
-    except Exception as exc:  # noqa: BLE001
-        logger.error(f"Bounds feeder error: {exc}")
-    finally:
-        try:
-            async with _fpga_calib_lock:
-                await _send_events(laserhead, None)
-                await laserhead.wait_fifo_empty()
-        except Exception:  # noqa: BLE001, S110
-            pass
-
-
 def _build_preview_events(laserhead, num_dots: int = 6) -> "list[tuple[int, int]]":
     _params, curve, scan_len = _get_optical_context(laserhead)
     bounds = CONFIG["calibration"]["visible_pixels"]
@@ -1389,7 +1461,7 @@ def set_bounds_preview(
     num_dots: int = 6,
 ) -> bool:
     """Toggle or set 'Preview Dots' projecting dots on 1 or all facets."""
-    global _bounds_active, _preview_facet, _bounds_feeder_task
+    global _bounds_active, _preview_facet
 
     if enabled is None:
         _bounds_active = not _bounds_active
@@ -1417,32 +1489,12 @@ def set_bounds_preview(
         logger.info(
             f"Preview Dots ENABLED ({num_dots} dots on {facet_label}, bounds={bounds})"
         )
-
-        if constants.ESP32:
-            if _bounds_feeder_task is not None:
-                try:
-                    _bounds_feeder_task.cancel()
-                except Exception:  # noqa: BLE001, S110
-                    pass
-            try:
-                loop = asyncio.get_event_loop()
-                _bounds_feeder_task = loop.create_task(
-                    _bounds_hardware_feeder(laserhead, events, facet=_preview_facet)
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(f"Could not start preview feeder task: {exc}")
     else:
         _set_mock_camera(
             mock_laser_events=None,
             mock_laser_pattern=None,
             mock_preview_facet=None,
         )
-        if _bounds_feeder_task is not None:
-            try:
-                _bounds_feeder_task.cancel()
-            except Exception:  # noqa: BLE001, S110
-                pass
-            _bounds_feeder_task = None
         logger.info("Preview Dots DISABLED")
 
     return _bounds_active
@@ -1472,26 +1524,30 @@ async def capture_jpeg_with_preview(laserhead, camera):
 
     if constants.ESP32:
         async with _fpga_calib_lock:
-            await laserhead.synchronize(True)
-            await laserhead.enable_comp(
-                laser0=False, laser1=False, polygon=False, synchronize=True
-            )
-            reps = _calc_exposure_reps(laserhead)
+            had_error = False
+            try:
+                await _start_scanhead_sync(laserhead)
+                reps = _calc_exposure_reps(laserhead)
 
-            if _preview_facet is not None:
-                true_facet = await laserhead.remap(_preview_facet)
-                await _send_events(
-                    laserhead, events, steps_line=0, repetitions=reps, facet=true_facet
-                )
-            else:
-                await _send_events(
-                    laserhead, events, steps_line=0, repetitions=reps * 4, facet=None
-                )
+                if _preview_facet is not None:
+                    true_facet = await laserhead.remap(_preview_facet)
+                    await _send_events(
+                        laserhead, events, steps_line=0, repetitions=reps, facet=true_facet
+                    )
+                else:
+                    await _send_events(
+                        laserhead, events, steps_line=0, repetitions=reps * 4, facet=None
+                    )
 
-            camera.discard_frame()
-            jpeg_data = camera.capture()
-            await _send_events(laserhead, None)
-            await laserhead.wait_fifo_empty()
-            return jpeg_data
+                camera.discard_frame()
+                jpeg_data = camera.capture()
+                await _send_events(laserhead, None)
+                await laserhead.wait_fifo_empty()
+                return jpeg_data
+            except Exception:
+                had_error = True
+                raise
+            finally:
+                await _stop_scanhead(laserhead, flush_fifo=had_error)
 
     return camera.capture()

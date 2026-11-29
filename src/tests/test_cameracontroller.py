@@ -37,6 +37,20 @@ def test_camera_pins_loaded_from_platform_config():
     assert camera.cam is not None
 
 
+def test_camera_optical_registers_enable_bpc_wpc():
+    """Verify set_exposure_ms enables BPC/WPC while keeping AEC/AGC/AWB disabled."""
+    camera.set_exposure_ms(camera.exposure_ms)
+    cam = camera.cam
+    assert cam is not None
+    assert cam.exposure_ctrl is False
+    assert cam.aec2 is False
+    assert cam.gain_ctrl is False
+    assert cam.whitebal is False
+    assert cam.awb_gain is False
+    assert cam.bpc is True
+    assert cam.wpc is True
+
+
 def test_camera_mock_capture():
     """Verify mock capture produces a valid JPEG."""
     data = camera.capture()
@@ -444,7 +458,9 @@ def test_background_calibration_sse_status_and_cancel():
         res_pat_bg = await client.post(
             "/api/calibration/pattern_error",
             headers={"Content-Type": "application/json"},
-            body=json.dumps({"num_dots": 6, "calibrate_first": True, "background": True}),
+            body=json.dumps(
+                {"num_dots": 6, "calibrate_first": True, "background": True}
+            ),
         )
         assert res_pat_bg.status_code == 202
         await asyncio.sleep(0.02)
@@ -646,20 +662,43 @@ def test_event_driven_print_loop_and_zero_steps(tmp_path, monkeypatch):
 
 
 def test_check_crash_loop_rtc_raises_in_safe_mode(monkeypatch):
-    """Verify check_crash_loop_rtc() raises RuntimeError when crash limit is reached."""
+    """Verify check_crash_loop_rtc() allows up to MAX_BOOT_CRASHES - 1 and raises at limit."""
     import pytest
 
+    import main as main_mod
     from control import bootlib
 
     class DummyRTC:
+        def __init__(self, initial):
+            self.buf = initial
+
         def memory(self, data=None):
             if data is None:
-                return b"3"
+                return self.buf
+            self.buf = data
             return None
 
-    monkeypatch.setattr(bootlib.machine, "RTC", DummyRTC, raising=False)
+    assert bootlib.MAX_BOOT_CRASHES == 15
+    assert main_mod.BOOT_STABLE_DELAY_S == 20
+
+    # Below limit (count = 14) must increment without entering safe mode
+    rtc_ok = DummyRTC(str(bootlib.MAX_BOOT_CRASHES - 1).encode())
+    monkeypatch.setattr(bootlib.machine, "RTC", lambda: rtc_ok, raising=False)
+    bootlib.check_crash_loop_rtc()
+    assert rtc_ok.buf == str(bootlib.MAX_BOOT_CRASHES).encode()
+    assert bootlib.is_safe_mode() is False
+
+    # At limit (count = 15) must raise SAFE MODE error and flag safe mode
+    rtc_limit = DummyRTC(str(bootlib.MAX_BOOT_CRASHES).encode())
+    monkeypatch.setattr(bootlib.machine, "RTC", lambda: rtc_limit, raising=False)
     with pytest.raises(RuntimeError, match="SAFE MODE ACTIVATED"):
         bootlib.check_crash_loop_rtc()
+    assert bootlib.is_safe_mode() is True
+
+    # Marking boot successful writes explicit b"0" and clears safe mode
+    bootlib.mark_boot_successfull()
+    assert rtc_limit.buf == b"0"
+    assert bootlib.is_safe_mode() is False
 
 
 def test_print_loop_prep_without_suffix_and_invalid_override(monkeypatch):
@@ -748,7 +787,12 @@ def test_calibration_esp32_uses_synchronize_kwarg(monkeypatch):
     class StrictLaserhead:
         def __init__(self):
             self.cfg = types.SimpleNamespace(
-                laser_timing={"scanline_ticks": 42000, "bitsinscanline": 40, "rpm": 3000, "facets": 4}
+                laser_timing={
+                    "scanline_ticks": 42000,
+                    "bitsinscanline": 40,
+                    "rpm": 3000,
+                    "facets": 4,
+                }
             )
 
         async def synchronize(self, value=True):
@@ -875,3 +919,366 @@ def test_deploy_assets_migrates_existing_config_old(tmp_path, monkeypatch):
     assert merged["wifi_login"]["password"] == "secret"
     assert merged["new_key"] == 42
     assert not old_cfg.exists()
+
+
+def test_preview_dots_on_demand_and_scanhead_shutdown_on_esp32(monkeypatch):
+    """Verify Preview Dots avoids background FIFO feeding and turns scanhead OFF."""
+    import pytest
+    from control import calibration, constants
+
+    assert not hasattr(calibration, "_bounds_hardware_feeder")
+    assert not hasattr(calibration, "_bounds_feeder_task")
+
+    class _FakeCfg:
+        laser_timing = {
+            "bitsinscanline": 560,
+            "scanline_ticks": 42000,
+            "rpm": 3000,
+            "facets": 4,
+        }
+
+    class _FakeLaserhead:
+        cfg = _FakeCfg()
+
+        def __init__(self):
+            self.sync_calls = []
+            self.comp_calls = []
+            self.sent_events = []
+            self.flushed = 0
+            self.wait_calls = 0
+            self.raise_on_wait = False
+
+        async def synchronize(self, value=True):
+            self.sync_calls.append(value)
+            return True
+
+        async def enable_comp(self, **kwargs):
+            self.comp_calls.append(kwargs)
+
+        async def remap(self, facet_id=0):
+            return int(facet_id)
+
+        async def write_events(self, events, steps_line=0, repetitions=1, facet=None):
+            self.sent_events.append((events, repetitions, facet))
+
+        async def wait_fifo_empty(self):
+            self.wait_calls += 1
+            if self.raise_on_wait:
+                raise TimeoutError("fifo timeout")
+
+        def flush(self):
+            self.flushed += 1
+
+    class _FakeCamera:
+        def __init__(self):
+            self.discards = 0
+
+        def discard_frame(self):
+            self.discards += 1
+
+        def capture(self):
+            return b"\xff\xd8mock\xff\xd9"
+
+    async def run():
+        lh = _FakeLaserhead()
+        cam = _FakeCamera()
+        monkeypatch.setattr(constants, "ESP32", True)
+        monkeypatch.setattr(calibration, "_bounds_active", False)
+        monkeypatch.setattr(calibration, "_preview_facet", 0)
+
+        calibration.set_bounds_preview(lh, enabled=True, facet=0)
+        try:
+            data = await calibration.capture_jpeg_with_preview(lh, cam)
+            assert data == b"\xff\xd8mock\xff\xd9"
+            assert lh.sync_calls == [True, False]
+            assert cam.discards == 1
+            assert lh.sent_events[-1][0] is None
+            assert lh.comp_calls[-1] == {
+                "laser0": False,
+                "laser1": False,
+                "polygon": False,
+                "synchronize": False,
+            }
+            assert lh.flushed == 0
+
+            # Timeout during FIFO drain must flush and still power down scanhead
+            lh.raise_on_wait = True
+            with pytest.raises(TimeoutError):
+                await calibration.capture_jpeg_with_preview(lh, cam)
+            assert lh.flushed == 1
+            assert lh.sync_calls == [True, False, True, False]
+            assert lh.comp_calls[-1]["synchronize"] is False
+            assert lh.comp_calls[-1]["polygon"] is False
+        finally:
+            calibration.set_bounds_preview(lh, enabled=False)
+
+    asyncio.run(run())
+
+
+def test_scan_visibility_rejects_hotpixel_noise_and_stops_scanhead(monkeypatch):
+    """Verify Scan Visibility filters 2x2 sensor noise and disables synchronize on exit."""
+    from contextlib import contextmanager
+
+    import numpy as np
+    from control import calibration, constants
+
+    class _FakeCfg:
+        laser_timing = {
+            "bitsinscanline": 560,
+            "scanline_ticks": 42000,
+            "rpm": 3000,
+            "facets": 4,
+        }
+
+    class _FakeLaserhead:
+        cfg = _FakeCfg()
+
+        def __init__(self):
+            self.sync_calls = []
+            self.comp_calls = []
+            self.active_t_start = None
+            self.flushed = 0
+
+        async def synchronize(self, value=True):
+            self.sync_calls.append(value)
+            return True
+
+        async def enable_comp(self, **kwargs):
+            self.comp_calls.append(kwargs)
+
+        async def remap(self, facet_id=0):
+            return int(facet_id)
+
+        async def write_events(self, events, steps_line=0, repetitions=1, facet=None):
+            if events:
+                self.active_t_start = events[0][0]
+
+        async def wait_fifo_empty(self):
+            return None
+
+        def flush(self):
+            self.flushed += 1
+
+    class _FakeCamera:
+        def __init__(self, lh):
+            self.lh = lh
+            self.discards = 0
+            self.capture_idx = 0
+
+        @contextmanager
+        def analysis_mode(self, **_kwargs):
+            yield self
+
+        def discard_frame(self):
+            self.discards += 1
+
+        def capture_grayscale_array(self):
+            frame = np.full((600, 800), 22, dtype=np.uint8)
+            if self.capture_idx > 0 and self.lh.active_t_start is not None:
+                px = round((self.lh.active_t_start * 560) / 42000)
+                if 200 <= px <= 440:
+                    # Realistic 3x3 laser spot (~13.2 um) well above hotpixel threshold
+                    frame[298:302, 398:402] = 110
+                else:
+                    # Simulate OV2640 2x2 hotpixel noise (~9.9 um, peak ~35)
+                    frame[20:22, 20:22] = 57
+            self.capture_idx += 1
+            return frame
+
+    async def run():
+        lh = _FakeLaserhead()
+        cam = _FakeCamera(lh)
+        orig_bounds = constants.CONFIG["calibration"].get("visible_pixels")
+        monkeypatch.setattr(constants, "ESP32", True)
+        monkeypatch.setattr(calibration, "update_config", lambda: None)
+        try:
+            res = await calibration.run_scan_visibility(
+                lh, cam, facet=0, step=20, fast=True
+            )
+            bounds = res["visible_pixels"]
+            assert bounds is not None
+            assert 190 <= bounds[0] <= 210
+            assert 435 <= bounds[1] <= 450
+            assert lh.sync_calls == [True, False]
+            assert lh.comp_calls[-1] == {
+                "laser0": False,
+                "laser1": False,
+                "polygon": False,
+                "synchronize": False,
+            }
+            # 2 discards for dark frame + 2 discards per probe
+            assert cam.discards == 2 + 2 * res["timing"]["captures"]
+
+            # Sync failure must raise RuntimeError and still power down scanhead
+            import pytest
+
+            async def _fail_sync(_value=True):
+                lh.sync_calls.append(_value)
+                return False if _value else True
+
+            monkeypatch.setattr(lh, "synchronize", _fail_sync)
+            with pytest.raises(RuntimeError, match="synchronization failed"):
+                await calibration.run_scan_visibility(
+                    lh, cam, facet=0, step=20, fast=True
+                )
+            assert lh.sync_calls[-1] is False
+            assert lh.comp_calls[-1] == {
+                "laser0": False,
+                "laser1": False,
+                "polygon": False,
+                "synchronize": False,
+            }
+        finally:
+            constants.CONFIG["calibration"]["visible_pixels"] = orig_bounds
+
+    asyncio.run(run())
+
+
+def test_capture_dark_frame_takes_max_of_two_frames_on_esp32(monkeypatch):
+    """Verify ESP32 dark frame uses 2 discards and pixel-wise max of 2 dark captures."""
+    import numpy as np
+    from control import calibration, constants
+
+    class _DarkCam:
+        def __init__(self):
+            self.discards = 0
+            self.idx = 0
+
+        def discard_frame(self):
+            self.discards += 1
+
+        def capture_grayscale_array(self):
+            arr = np.full((10, 10), 20, dtype=np.uint8)
+            if self.idx == 0:
+                arr[2, 2] = 90
+            else:
+                arr[7, 7] = 105
+            self.idx += 1
+            return arr
+
+    cam = _DarkCam()
+    monkeypatch.setattr(constants, "ESP32", True)
+    frame, cap_ms = calibration._capture_dark_frame(cam)
+    assert cam.discards == 2
+    assert cam.idx == 2
+    assert cap_ms >= 0
+    assert int(frame[2, 2]) == 90
+    assert int(frame[7, 7]) == 105
+    assert int(frame[0, 0]) == 20
+
+
+def test_scan_visibility_ignores_isolated_coarse_glitch(monkeypatch):
+    """Verify isolated coarse glitch (e.g. px=50) does not corrupt contiguous bounds."""
+    from contextlib import contextmanager
+
+    import numpy as np
+    from control import calibration, constants
+
+    class _FakeCfg:
+        laser_timing = {
+            "bitsinscanline": 560,
+            "scanline_ticks": 42000,
+            "rpm": 3000,
+            "facets": 4,
+        }
+
+    class _FakeLaserhead:
+        cfg = _FakeCfg()
+
+        def __init__(self):
+            self.active_t_start = None
+
+        async def synchronize(self, value=True):
+            return True
+
+        async def enable_comp(self, **kwargs):
+            return None
+
+        async def remap(self, facet_id=0):
+            return int(facet_id)
+
+        async def write_events(self, events, steps_line=0, repetitions=1, facet=None):
+            if events:
+                self.active_t_start = events[0][0]
+
+        async def wait_fifo_empty(self):
+            return None
+
+        def flush(self):
+            return None
+
+    class _GlitchCamera:
+        def __init__(self, lh):
+            self.lh = lh
+            self.capture_idx = 0
+
+        @contextmanager
+        def analysis_mode(self, **_kwargs):
+            yield self
+
+        def discard_frame(self):
+            return None
+
+        def capture_grayscale_array(self):
+            frame = np.full((600, 800), 22, dtype=np.uint8)
+            if self.capture_idx >= 2 and self.lh.active_t_start is not None:
+                px = round((self.lh.active_t_start * 560) / 42000) + 1
+                if px == 50 or (200 <= px <= 440):
+                    frame[298:302, 398:402] = 120
+            self.capture_idx += 1
+            return frame
+
+    async def run():
+        lh = _FakeLaserhead()
+        cam = _GlitchCamera(lh)
+        orig_bounds = constants.CONFIG["calibration"].get("visible_pixels")
+        monkeypatch.setattr(constants, "ESP32", True)
+        monkeypatch.setattr(calibration, "update_config", lambda: None)
+        try:
+            res = await calibration.run_scan_visibility(
+                lh, cam, facet=0, step=20, fast=True
+            )
+            bounds = res["visible_pixels"]
+            assert bounds is not None
+            assert 195 <= bounds[0] <= 205
+            assert 435 <= bounds[1] <= 445
+        finally:
+            constants.CONFIG["calibration"]["visible_pixels"] = orig_bounds
+
+    asyncio.run(run())
+
+
+def test_camera_snapshot_dark_skips_preview_dots(monkeypatch):
+    """Verify GET /api/camera/snapshot?dark=1 captures directly without preview dots."""
+    from control import webapp
+
+    calls = {"preview": 0, "direct": 0}
+
+    async def _fake_preview(_lh, _cam):
+        calls["preview"] += 1
+        return b"\xff\xd8preview\xff\xd9"
+
+    def _fake_direct():
+        calls["direct"] += 1
+        return b"\xff\xd8dark\xff\xd9"
+
+    monkeypatch.setattr(webapp, "capture_jpeg_with_preview", _fake_preview)
+    monkeypatch.setattr(webapp.camera, "capture", _fake_direct)
+
+    async def run():
+        client = TestClient(app)
+        await client.post(
+            "/",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            body="password=hex",
+        )
+        res_dark = await client.get("/api/camera/snapshot?dark=1")
+        assert res_dark.status_code == 200
+        assert _body(res_dark) == b"\xff\xd8dark\xff\xd9"
+
+        res_norm = await client.get("/api/camera/snapshot")
+        assert res_norm.status_code == 200
+        assert _body(res_norm) == b"\xff\xd8preview\xff\xd9"
+        assert calls == {"preview": 1, "direct": 1}
+
+    asyncio.run(run())

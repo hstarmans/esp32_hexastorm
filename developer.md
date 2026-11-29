@@ -44,7 +44,7 @@ External dependencies are split cleanly by role so no manual symlinks are needed
 
 ## Building & Flashing Firmware (Recommended: Docker)
 
-The repository ships a self-contained [Dockerfile](Dockerfile) built on `espressif/idf:v5.5.2` with MicroPython `v1.28.0`, prebuilt `mpy-cross`, ESP32 submodules, `freezefs`, and `pyclean` baked into a cached image layer. Because `.dockerignore` excludes the workspace source tree from the Docker build context, edits to your Python/HTML/C files never invalidate the toolchain image cache.
+The repository ships a self-contained slim [Dockerfile](Dockerfile) built on `ubuntu:24.04` with ESP-IDF `v5.5.2` (`esp32s3`-only toolchain), MicroPython `v1.28.0`, prebuilt `mpy-cross`, minimal ESP32/unix submodules, `freezefs`, and `pyclean` baked into cached image layers. Because `.dockerignore` excludes the workspace source tree from the Docker build context, edits to your Python/HTML/C files never invalidate the toolchain image cache.
 
 1. **One-command build & flash (host USB):**
    ```bash
@@ -151,8 +151,8 @@ After flashing MicroPython, connect over USB using `mpremote` (recommended) or [
 
 ### Boot Sequence & Crash Recovery
 1. `src/boot.py` imports `control.bootlib` → `control.constants`. On ESP32, `constants.deploy_assets()` extracts `frozen_root` whenever `BUILD_ID` changes, safely backing up and recursively merging existing `config.json` user settings via `merge_configs()`, and invalidates stale compiled templates.
-2. `bootlib.check_crash_loop_rtc()` increments a boot counter in RTC RAM and raises a safe-mode error after `3` consecutive failed boots so USB/REPL recovery stays reachable.
-3. `src/main.py` starts `network_manager()` (STA Wi-Fi with AP fallback + NTP + RGB status LEDs), optional WebREPL, the Microdot webserver on port `5000`, and a background `_mark_boot_stable()` task that waits 5 seconds before clearing the RTC crash counter via `bootlib.mark_boot_successfull()`.
+2. `bootlib.check_crash_loop_rtc()` increments a boot counter in RTC RAM and raises a safe-mode error after `15` consecutive failed boots (setting `SAFE_MODE` so `main.py` skips startup and USB/REPL recovery stays reachable).
+3. `src/main.py` starts `network_manager()` (STA Wi-Fi with AP fallback + NTP + RGB status LEDs), optional WebREPL, the Microdot webserver on port `5000`, and a background `_mark_boot_stable()` task that waits 20 seconds before resetting the RTC crash counter to `b"0"` via `bootlib.mark_boot_successfull()`.
 
 ### Persistence (`SafeNVS` & `config.json`)
 * `SafeNVS` (`src/control/constants.py`) stores `mpos_{x,y,z}` and `woff_{x,y,z}` in ESP32 NVS as 32-bit micrometer integers (`mm × 1000`), falling back to `src/root/nvs_mock.json` on PC.
