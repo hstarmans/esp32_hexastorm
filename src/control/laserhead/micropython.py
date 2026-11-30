@@ -257,41 +257,50 @@ class Laserhead(ESP32Host, BaseLaserhead):
         cur_sync = fpga_st["synchronized"]
         cur_polygon = bool(self._pin_state & (1 << 2))
 
-        if not cur_sync:
-            sync_success = await self.synchronize(True)
-            if not sync_success:
-                logger.error("Diode test failed: Laser cannot be synchronized.")
-                self.state["components"]["diodetest"] = {
-                    "passed": False,
-                    "error_reason": "Laser cannot be synchronized",
-                    "global_mean_ms": 0.0,
-                    "global_deviation_perc": 0.0,
-                    "expected_rpm": self.cfg.laser_timing["rpm"],
-                    "measured_rpm": 0,
-                    "facets": {},
-                }
+        try:
+            if not cur_sync:
+                sync_success = await self.synchronize(True)
+                if not sync_success:
+                    logger.error("Diode test failed: Laser cannot be synchronized.")
+                    self.state["components"]["diodetest"] = {
+                        "passed": False,
+                        "error_reason": "Laser cannot be synchronized",
+                        "global_mean_ms": 0.0,
+                        "global_deviation_perc": 0.0,
+                        "expected_rpm": self.cfg.laser_timing["rpm"],
+                        "measured_rpm": 0,
+                        "facets": {},
+                    }
+                    return
 
-                # Restore synchronization and motor to their original states
-                await self.enable_comp(polygon=cur_polygon)
+            if self.cur_facet_means is None:
+                self.cur_facet_means = await self.measure_facet_means()
+            shift = find_shift(self.cur_facet_means, self.facet_means)[0]
 
-                await self.notify_listeners()
-                return
-        if self.cur_facet_means is None:
-            self.cur_facet_means = await self.measure_facet_means()
-        shift = find_shift(self.cur_facet_means, self.facet_means)[0]
-
-        # 2. Pass shift and stored calibration reference down to the parent
-        self.state["components"]["diodetest"] = await super().test_laserhead(
-            shift=shift,
-            ref_facet_means=self.facet_means,
-        )
-
-        # Restore synchronization and motor to their original states
-
-        if not cur_sync:
-            await self.synchronize(False)
-            await self.enable_comp(polygon=cur_polygon)
-        await self.notify_listeners()
+            # 2. Pass shift and stored calibration reference down to the parent
+            self.state["components"]["diodetest"] = await super().test_laserhead(
+                shift=shift,
+                ref_facet_means=self.facet_means,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"Diode test failed with exception: {exc}")
+            self.state["components"]["diodetest"] = {
+                "passed": False,
+                "error_reason": f"Diode test error: {exc}",
+                "global_mean_ms": 0.0,
+                "global_deviation_perc": 0.0,
+                "expected_rpm": self.cfg.laser_timing["rpm"],
+                "measured_rpm": 0,
+                "facets": {},
+            }
+        finally:
+            if not cur_sync:
+                try:
+                    await self.synchronize(False)
+                    await self.enable_comp(polygon=cur_polygon)
+                except Exception as cleanup_exc:  # noqa: BLE001
+                    logger.warning(f"Diode test cleanup warning: {cleanup_exc}")
+            await self.notify_listeners()
 
 
 @syncable

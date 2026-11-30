@@ -29,6 +29,7 @@ from .calibration import (
     start_calibration_status,
     update_custom_facets,
 )
+
 # Initialize laserhead (ESP32Host I2C0 on pins 17/18) before camera so esp32-camera SCCB keeps I2C0.
 from .constants import CONFIG, CONFIG_FILE, NVS_FILE, update_config
 from .laserhead import laserhead
@@ -143,6 +144,21 @@ devicestate = DeviceState(laserhead)
 # --- AUTHENTICATION MIDDLEWARE ---
 
 
+API_PATHS = (
+    "/api/",
+    "/control/",
+    "/print/",
+    "/state",
+    "/gotopoint",
+    "/home",
+    "/setworkspacezero",
+    "/upload",
+    "/deletefile",
+    "/reset",
+    "/clearerror",
+)
+
+
 @app.before_request
 @with_session
 async def authenticate(request, session):
@@ -157,23 +173,20 @@ async def authenticate(request, session):
     if not is_authorized(session):
         # Voor AJAX/Fetch/SSE calls sturen we een 401 (Unauthorized)
         # Voor gewone pagina navigatie (zoals /logout) redirecten we naar de login
-        api_paths = (
-            "/api/",
-            "/control/",
-            "/print/",
-            "/state",
-            "/gotopoint",
-            "/home",
-            "/setworkspacezero",
-            "/upload",
-            "/deletefile",
-            "/reset",
-            "/clearerror",
-        )
-        if request.path.startswith(api_paths):
+        if request.path.startswith(API_PATHS):
             return {"error": "Unauthorized"}, 401
 
         return redirect("/")
+
+
+@app.errorhandler(Exception)
+async def handle_unhandled_error(request, exc):
+    """Return structured error responses instead of silent/bare 500 crashes."""
+    logger.error(f"Unhandled error on {request.path}: {exc}")
+    msg = f"System error: {exc}"
+    if request.path.startswith(API_PATHS):
+        return {"error": msg}, 500
+    return Response(msg, status_code=500, headers={"Content-Type": "text/plain"})
 
 
 # --- ROUTES ---
@@ -440,13 +453,28 @@ async def home(request, session):
     return devicestate.data
 
 
+async def _prepare_manual_toggle(label: str):
+    """Guard manual laser/prism toggles and leave Preview Dots mode cleanly."""
+    if laserhead.state["printing"]:
+        return {"error": f"Cannot toggle {label} while printing"}, 409
+    if is_calibration_running():
+        return {"error": f"Cannot toggle {label} while calibrating"}, 409
+    if is_bounds_active():
+        set_bounds_preview(laserhead=laserhead, enabled=False)
+        devicestate.update()
+        await laserhead.notify_listeners()
+    return None
+
+
 @app.post("/control/laser")
 @with_session
 async def toggle_laser(request, session):
-    # Safety check: Don't toggle hardware while printing
-    if laserhead.state["printing"]:
-        return {"error": "Cannot toggle laser while printing"}, 409
+    err = await _prepare_manual_toggle("laser")
+    if err is not None:
+        return err
     await laserhead.toggle_laser()
+    devicestate.update()
+    await laserhead.notify_listeners()
     # Return the new state immediately so the button updates color instantly
     return devicestate.data
 
@@ -454,9 +482,12 @@ async def toggle_laser(request, session):
 @app.post("/control/prism")
 @with_session
 async def toggle_prism(request, session):
-    if laserhead.state["printing"]:
-        return {"error": "Cannot toggle prism while printing"}, 409
+    err = await _prepare_manual_toggle("prism")
+    if err is not None:
+        return err
     await laserhead.toggle_prism()
+    devicestate.update()
+    await laserhead.notify_listeners()
     return devicestate.data
 
 
@@ -580,26 +611,321 @@ async def clear_error_route(request, session):
     return devicestate.data
 
 
+async def _push_sse_logs(sse, since_seq: int) -> int:
+    """Send buffered log lines newer than ``since_seq`` over an open SSE stream."""
+    entries, cur_seq = bootlib.get_log_entries(since_seq)
+    if entries:
+        await sse.send(
+            {
+                "seq": cur_seq,
+                "lines": [{"seq": s, "text": t} for s, t in entries],
+            },
+            event="logs",
+        )
+    return cur_seq
+
+
 @app.route("/state")
 @with_sse
 @with_session
 async def state(request, session, sse):
     # Send initial state immediately upon connection
+    last_ver = getattr(laserhead, "_state_version", 0)
+    _, last_log_seq = bootlib.get_log_entries(0)
     await sse.send(devicestate.data)
 
     while True:
         try:
-            # WAIT here forever until update_event.set() is called
-            # This uses 0 CPU.
-            await laserhead.statechange.wait()
+            cur_ver = getattr(laserhead, "_state_version", 0)
+            if cur_ver == last_ver:
+                try:
+                    await asyncio.wait_for(laserhead.statechange.wait(), 5)
+                except asyncio.TimeoutError:
+                    last_log_seq = await _push_sse_logs(sse, last_log_seq)
+                    await sse.send("ping")
+                    continue
+                cur_ver = getattr(laserhead, "_state_version", 0)
+            last_ver = cur_ver
             devicestate.laserhead_update()
-            # We woke up! Send the data.
+            # We woke up (or saw a newer _state_version)! Send the data.
             await sse.send(devicestate.data, event="message")
+            last_log_seq = await _push_sse_logs(sse, last_log_seq)
             # YIELD to ensure the data actually goes out before we wait again
             await asyncio.sleep(0)
         except Exception as e:  # noqa: BLE001
             logger.error(f"State update failed: {e}")
             break
+
+
+@app.get("/api/logs")
+@with_session
+async def api_get_logs(request, session):
+    """Return buffered firmware log lines strictly newer than ``since``."""
+    raw_since = request.args.get("since", "0") or "0"
+    try:
+        since = max(0, int(raw_since))
+    except ValueError:
+        since = 0
+    entries, seq = bootlib.get_log_entries(since)
+    return {
+        "seq": seq,
+        "lines": [{"seq": s, "text": t} for s, t in entries],
+    }
+
+
+@app.post("/api/logs/clear")
+@with_session
+async def api_clear_logs(request, session):
+    """Clear the in-memory firmware log ring buffer."""
+    seq = bootlib.clear_log_buffer()
+    return {"status": "ok", "seq": seq}
+
+
+_debug_ns = None
+_DEBUG_OUTPUT_MAX = 8192
+_DEBUG_FILE_MAX = 65536
+
+
+def _get_debug_ns() -> dict:
+    """Return persistent namespace dict for the live developer console."""
+    global _debug_ns
+    if _debug_ns is None:
+        import gc
+
+        from . import calibration
+
+        _debug_ns = {
+            "lh": laserhead,
+            "laserhead": laserhead,
+            "cam": camera,
+            "camera": camera,
+            "calibration": calibration,
+            "CONFIG": CONFIG,
+            "constants": constants,
+            "bootlib": bootlib,
+            "app": app,
+            "os": os,
+            "sys": sys,
+            "gc": gc,
+            "asyncio": asyncio,
+            "machine": machine,
+        }
+    return _debug_ns
+
+
+def _normalize_debug_parts(raw_path: str):
+    """Return normalized path segments or None if traversal is attempted."""
+    parts = []
+    for seg in (raw_path or "").replace("\\", "/").split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            return None
+        parts.append(seg)
+    return parts
+
+
+def _resolve_debug_path(raw_path: str):
+    """Resolve user-supplied virtual path to local filesystem path, or None on '..'."""
+    parts = _normalize_debug_parts(raw_path)
+    if parts is None:
+        return None
+    root = "/" if constants.ESP32 else "src/root"
+    if not parts:
+        return root
+    prefix = "" if root == "/" else root
+    return f"{prefix}/{'/'.join(parts)}"
+
+
+def _format_debug_exc(exc: BaseException) -> str:
+    """Format an exception identically on MicroPython and CPython."""
+    if hasattr(sys, "print_exception"):
+        import io
+
+        buf = io.StringIO()
+        sys.print_exception(exc, buf)  # type: ignore[attr-defined]
+        return buf.getvalue().rstrip()
+    import traceback
+
+    return "".join(
+        traceback.format_exception(type(exc), exc, exc.__traceback__)
+    ).rstrip()
+
+
+@app.post("/api/debug/exec")
+@with_session
+async def api_debug_exec(request, session):
+    """Execute a synchronous or awaitable Python snippet inside the live server."""
+    if laserhead.state["printing"]:
+        return {"error": "Refusing console execution while printing"}, 409
+
+    data = request.json or {}
+    code = (data.get("code") or "").rstrip()
+    if not code.strip():
+        return {"error": "Empty command"}, 400
+
+    ns = _get_debug_ns()
+    chunks = []
+    total_len = 0
+    truncated_out = False
+
+    def _dbg_print(*args, sep=" ", end="\n", file=None):
+        nonlocal total_len, truncated_out
+        if file is not None:
+            print(*args, sep=sep, end=end, file=file)
+            return
+        text = sep.join(str(a) for a in args) + end
+        if total_len < _DEBUG_OUTPUT_MAX:
+            rem = _DEBUG_OUTPUT_MAX - total_len
+            if len(text) > rem:
+                chunks.append(text[:rem])
+                truncated_out = True
+                total_len = _DEBUG_OUTPUT_MAX
+            else:
+                chunks.append(text)
+                total_len += len(text)
+        else:
+            truncated_out = True
+
+    orig_print = ns.get("print")
+    ns["print"] = _dbg_print
+    result_repr = None
+    error_text = None
+
+    try:
+        if "await" in code:
+            indented = "\n".join("    " + ln for ln in code.splitlines())
+            try:
+                exec(
+                    "async def __dbg_fn__():\n    return (\n" + indented + "\n    )", ns
+                )
+            except SyntaxError:
+                exec("async def __dbg_fn__():\n" + indented, ns)
+            dbg_fn = ns["__dbg_fn__"]
+            val = await dbg_fn() if callable(dbg_fn) else None
+            if val is not None:
+                result_repr = repr(val)
+        else:
+            try:
+                val = eval(code, ns)
+                if val is not None:
+                    result_repr = repr(val)
+            except SyntaxError:
+                exec(code, ns)
+    except Exception as exc:
+        error_text = _format_debug_exc(exc)
+    finally:
+        ns.pop("__dbg_fn__", None)
+        if orig_print is None:
+            ns.pop("print", None)
+        else:
+            ns["print"] = orig_print
+
+    if result_repr is not None and len(result_repr) > _DEBUG_OUTPUT_MAX:
+        result_repr = result_repr[:_DEBUG_OUTPUT_MAX] + "\n... [truncated]"
+
+    output = "".join(chunks)
+    if truncated_out:
+        output += "\n... [truncated]"
+
+    return {
+        "ok": error_text is None,
+        "output": output,
+        "result": result_repr,
+        "error": error_text,
+    }
+
+
+@app.get("/api/debug/files")
+@with_session
+async def api_debug_files(request, session):
+    """List files and directories under flash/root for developer inspection."""
+    raw_path = request.args.get("path", "/") or "/"
+    parts = _normalize_debug_parts(raw_path)
+    full_path = _resolve_debug_path(raw_path)
+    if parts is None or full_path is None:
+        return {"error": "Invalid path"}, 400
+
+    norm_path = "/" + "/".join(parts)
+    try:
+        names = os.listdir(full_path)
+    except OSError as exc:
+        return {"error": str(exc)}, 404
+
+    entries = []
+    base_full = "" if full_path == "/" else full_path
+    base_rel = "" if norm_path == "/" else norm_path
+    for name in names:
+        child_full = f"{base_full}/{name}"
+        child_rel = f"{base_rel}/{name}"
+        try:
+            st = os.stat(child_full)
+            is_dir = bool(st[0] & 0x4000)
+            size = 0 if is_dir else st[6]
+        except OSError:
+            is_dir = False
+            size = 0
+        entries.append(
+            {
+                "name": name,
+                "path": child_rel,
+                "is_dir": is_dir,
+                "size": size,
+            }
+        )
+
+    entries.sort(key=lambda e: (not e["is_dir"], str(e["name"]).lower()))
+    return {"path": norm_path, "entries": entries}
+
+
+@app.get("/api/debug/file")
+@with_session
+async def api_debug_file(request, session):
+    """Read or download a single file under flash/root."""
+    raw_path = request.args.get("path", "") or ""
+    parts = _normalize_debug_parts(raw_path)
+    full_path = _resolve_debug_path(raw_path)
+    if parts is None or full_path is None or not parts:
+        return {"error": "Invalid file path"}, 400
+
+    norm_path = "/" + "/".join(parts)
+    try:
+        st = os.stat(full_path)
+    except OSError as exc:
+        return {"error": str(exc)}, 404
+
+    if st[0] & 0x4000:
+        return {"error": "Path is a directory"}, 400
+
+    download = (request.args.get("download", "") or "").lower() in ("1", "true")
+    if download:
+        return send_file(full_path, max_age=0)
+
+    size = st[6]
+    try:
+        with open(full_path, "rb") as f:
+            raw = f.read(_DEBUG_FILE_MAX + 1)
+    except OSError as exc:
+        return {"error": str(exc)}, 404
+
+    truncated = len(raw) > _DEBUG_FILE_MAX
+    if truncated:
+        raw = raw[:_DEBUG_FILE_MAX]
+
+    try:
+        content = raw.decode("utf-8")
+        binary = False
+    except UnicodeError:
+        content = ""
+        binary = True
+
+    return {
+        "path": norm_path,
+        "size": size,
+        "truncated": truncated,
+        "binary": binary,
+        "content": content,
+    }
 
 
 @app.get("/api/settings")
@@ -740,10 +1066,24 @@ async def camera_snapshot(request, session):
             headers={"Content-Type": "text/plain"},
         )
 
-    if request.args.get("dark") in ("1", "true", "yes"):
-        jpeg_data = camera.capture()
-    else:
-        jpeg_data = await capture_jpeg_with_preview(laserhead, camera)
+    try:
+        if request.args.get("dark") in ("1", "true", "yes"):
+            if hasattr(camera, "discard_frame"):
+                camera.discard_frame()
+            jpeg_data = camera.capture()
+        else:
+            jpeg_data = await capture_jpeg_with_preview(laserhead, camera)
+    except Exception as exc:  # noqa: BLE001
+        logger.error(f"Camera snapshot failed: {exc}")
+        if is_bounds_active():
+            set_bounds_preview(laserhead=laserhead, enabled=False)
+            devicestate.update()
+            await laserhead.notify_listeners()
+        return Response(
+            str(exc) or "Camera hardware capture failed",
+            status_code=500,
+            headers={"Content-Type": "text/plain"},
+        )
     if not jpeg_data:
         err_msg = camera.last_error or "Camera hardware capture failed"
         return Response(
@@ -817,6 +1157,7 @@ async def _run_calibration_managed(task_name: str, coro_factory):
     async def _progress_cb(_pct, _detail):
         devicestate.update()
         await laserhead.notify_listeners()
+        await asyncio.sleep(0.02 if constants.ESP32 else 0)
 
     start_calibration_status(task_name, f"Starting {task_name}...")
     devicestate.update()
@@ -948,6 +1289,11 @@ async def api_show_bounds(request, session):
     facet = data["facet"]
     if enabled and is_calibration_running():
         return {"error": "Busy calibrating"}, 409
+    if enabled and (
+        laserhead.state["components"].get("laser")
+        or laserhead.state["components"].get("rotating")
+    ):
+        await laserhead.enable_comp(laser0=False, laser1=False, polygon=False)
     active = set_bounds_preview(laserhead=laserhead, enabled=enabled, facet=facet)
 
     devicestate.update()

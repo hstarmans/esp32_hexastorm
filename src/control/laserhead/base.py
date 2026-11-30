@@ -204,6 +204,7 @@ class BaseLaserhead:
         self._pause = asyncio.Event()
         self._start = asyncio.Event()
         self.statechange = asyncio.Event()
+        self._state_version = 0
         self._debug = False
         self._laser_current = 0
         self._enable_steppers = False
@@ -526,6 +527,7 @@ class BaseLaserhead:
             logger.setLevel(logging.NOTSET)
 
     async def notify_listeners(self):
+        self._state_version += 1
         self.statechange.set()
         # Yield CPU for 1 cycle to let all web clients wake up and process the 'set' state
         await asyncio.sleep(0)

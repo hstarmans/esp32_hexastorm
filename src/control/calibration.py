@@ -96,7 +96,7 @@ VISIBILITY_PROBE_HALF_WIDTH_PX = 1
 
 # Global state for "Preview Dots" / "Show Bounds" preview
 _bounds_active = False
-_preview_facet = 0  # Default to Facet 0 (F1), or None for all 4 facets
+_preview_facet = None  # Default to all 4 facets (None), or int 0..3 for single facet
 _fpga_calib_lock = asyncio.Lock()
 
 # Global state for non-blocking calibration observability & cancellation
@@ -400,6 +400,14 @@ def _capture_dark_frame(camera) -> "tuple[Any, int]":
     return frame, capture_ms
 
 
+async def _yield_web(ms: int = 20) -> None:
+    """Give Microdot/lwIP a brief scheduling window between blocking camera/ulab calls."""
+    if constants.ESP32:
+        await asyncio.sleep(ms / 1000.0)
+    else:
+        await asyncio.sleep(0)
+
+
 async def project_and_capture_facet(
     laserhead,
     camera,
@@ -461,7 +469,9 @@ async def project_and_capture_facet(
         if timing_out is not None:
             timing_out["capture_ms"] = capture_ms
             timing_out["reps"] = reps
-        return frame
+
+    await _yield_web()
+    return frame
 
 
 async def _disable_preview_if_active(laserhead) -> None:
@@ -527,6 +537,7 @@ async def run_scan_visibility(
             dark_frame, dark_ms = _capture_dark_frame(camera)
             avg_capture_ms = float(dark_ms)
             logger.info(f"Scan Visibility dark frame captured in {dark_ms} ms")
+            await _yield_web()
 
             async def _probe_px(px: int, phase_label: str) -> bool:
                 nonlocal captures, capture_ms_sum, avg_capture_ms
@@ -719,6 +730,58 @@ def _read_period_means(laserhead, shift: int, num_facets: int) -> "list[float]":
     return [5.0] * num_facets
 
 
+def _resolve_directed_angle(
+    raw_dots, anchor_xy: "tuple[float, float] | None", reg_angle_deg: float
+) -> float:
+    """Resolve 180-degree regression ambiguity using a single low-u anchor dot."""
+    if anchor_xy is None or not raw_dots or raw_dots[0].shape[0] < 2:
+        return reg_angle_deg
+    f0 = raw_dots[0]
+    n = f0.shape[0]
+    mx = sum(float(f0[k, 0]) for k in range(n)) / n
+    my = sum(float(f0[k, 1]) for k in range(n)) / n
+    vx = mx - anchor_xy[0]
+    vy = my - anchor_xy[1]
+    if math.sqrt(vx * vx + vy * vy) < 20.0:
+        return reg_angle_deg
+    rad = math.radians(reg_angle_deg)
+    if (vx * math.cos(rad) + vy * math.sin(rad)) < 0.0:
+        return reg_angle_deg - 180.0 if reg_angle_deg > 0.0 else reg_angle_deg + 180.0
+    return reg_angle_deg
+
+
+async def _measure_scan_dir_anchor(
+    laserhead, camera, curve, centers: "list[float]", dark_frame, avg_capture_ms: float
+) -> "tuple[tuple[float, float] | None, int]":
+    """Project one dot near low-u start to resolve scan vector orientation (+180 deg vs 0)."""
+    u_probe = centers[1] if len(centers) >= 3 else centers[0]
+    probe_events = make_tick_dot_events([u_probe], dot_width_mm=0.02, curve=curve)
+    t_info: "dict[str, float | int]" = {}
+    frame = await project_and_capture_facet(
+        laserhead,
+        camera,
+        events=probe_events,
+        facet=0,
+        measured_capture_ms=avg_capture_ms,
+        timing_out=t_info,
+    )
+    dots, _metrics = get_dots_ulab(
+        frame,
+        dark_frame=dark_frame,
+        pixelsize=SVGA_PIXEL_SIZE_UM,
+        min_diameter_um=CALIBRATION_MIN_DIAMETER_UM,
+    )
+    del frame
+    gc.collect()
+    cap_ms = int(t_info.get("capture_ms", 0))
+    if dots.shape[0] >= 1:
+        n = dots.shape[0]
+        ax = sum(float(dots[k, 0]) for k in range(n)) / n
+        ay = sum(float(dots[k, 1]) for k in range(n)) / n
+        return (ax, ay), cap_ms
+    return None, cap_ms
+
+
 async def run_facet_calibration(
     laserhead,
     camera,
@@ -757,6 +820,11 @@ async def run_facet_calibration(
             await asyncio.sleep(0.05)
             dark_frame, dark_ms = _capture_dark_frame(camera)
             avg_capture_ms = float(dark_ms)
+            anchor_xy, probe_ms = await _measure_scan_dir_anchor(
+                laserhead, camera, curve, centers, dark_frame, avg_capture_ms
+            )
+            if probe_ms > 0:
+                avg_capture_ms = float(probe_ms)
 
             for it_idx in range(iterations):
                 raw_dots = []
@@ -807,11 +875,14 @@ async def run_facet_calibration(
                     if progress_callback:
                         await progress_callback(pct, facet)
 
+                reg_angle = _median_list([compute_angle_ulab(d) for d in raw_dots])
+                directed_angle = _resolve_directed_angle(raw_dots, anchor_xy, reg_angle)
                 res = summarize_facet_dots_ulab(
                     raw_dots,
                     spot_metrics,
                     pixelsize=SVGA_PIXEL_SIZE_UM,
-                    compute_rotation=True,
+                    compute_rotation=False,
+                    rotation_angle_deg=directed_angle,
                 )
                 all_iter_results.append(res)
                 logger.info(
@@ -958,6 +1029,7 @@ async def run_pattern_error(
                 f"Pattern Error started: dark={dark_ms} ms, slicer={slicer}, "
                 f"exposures_2d={exposures_2d}, verify_before_2d={verify_before_2d}"
             )
+            await _yield_web()
 
             shift = await laserhead.remap(0)
             period_means = _read_period_means(laserhead, shift, num_facets)
@@ -1020,11 +1092,25 @@ async def run_pattern_error(
                     if progress_callback:
                         await progress_callback(pct, facet)
 
+                anchor_xy, probe_ms = await _measure_scan_dir_anchor(
+                    laserhead, camera, curve, centers_1d, dark_frame, avg_capture_ms
+                )
+                captures += 1
+                capture_ms_sum += probe_ms
+                avg_capture_ms = capture_ms_sum / captures
+                reg_angle = _median_list([compute_angle_ulab(d) for d in raw_dots])
+                directed_angle = _resolve_directed_angle(raw_dots, anchor_xy, reg_angle)
+                logger.info(
+                    f"1D baseline scan angle: {directed_angle:.2f} deg "
+                    f"(reg={reg_angle:.2f} deg, anchor={anchor_xy})"
+                )
+
                 return summarize_facet_dots_ulab(
                     raw_dots,
                     spot_metrics,
                     pixelsize=SVGA_PIXEL_SIZE_UM,
-                    compute_rotation=True,
+                    compute_rotation=False,
+                    rotation_angle_deg=directed_angle,
                 )
 
             def _slice_2d(offsets_mm: "dict[int, tuple[float, float]]") -> dict:
@@ -1063,6 +1149,7 @@ async def run_pattern_error(
                 total_rows = plan["total_rows"]
                 active_rows = plan["rows"]
                 gc.collect()
+                await _yield_web()
                 # Reuse one single stacker buffer across facets (75% less peak heap)
                 stacker = VirtualStackerUlab(
                     expected_total_steps=total_rows,
@@ -1139,6 +1226,7 @@ async def run_pattern_error(
                             )
                         raw_dots.append(dots)
                         spot_metrics.append(metrics)
+                        await _yield_web()
                 finally:
                     del stacker
                     gc.collect()
@@ -1527,19 +1615,43 @@ async def capture_jpeg_with_preview(laserhead, camera):
             had_error = False
             try:
                 await _start_scanhead_sync(laserhead)
+                true_facet = (
+                    await laserhead.remap(_preview_facet)
+                    if _preview_facet is not None
+                    else None
+                )
+
+                async def _push_preview(burst_reps: int) -> None:
+                    if true_facet is not None:
+                        await _send_events(
+                            laserhead,
+                            events,
+                            steps_line=0,
+                            repetitions=burst_reps,
+                            facet=true_facet,
+                        )
+                    else:
+                        await _send_events(
+                            laserhead,
+                            events,
+                            steps_line=0,
+                            repetitions=burst_reps * 4,
+                            facet=None,
+                        )
+
                 reps = _calc_exposure_reps(laserhead)
-
-                if _preview_facet is not None:
-                    true_facet = await laserhead.remap(_preview_facet)
-                    await _send_events(
-                        laserhead, events, steps_line=0, repetitions=reps, facet=true_facet
+                await _push_preview(reps)
+                if getattr(camera, "web_fb_count", 1) >= 2:
+                    # Pop pre-laser queued buffer (buf 0) + mid rolling-shutter buffer (buf 1)
+                    camera.discard_frame()
+                    camera.discard_frame()
+                    topup_reps = _calc_exposure_reps(
+                        laserhead, measured_capture_ms=650.0
                     )
+                    await _push_preview(topup_reps)
                 else:
-                    await _send_events(
-                        laserhead, events, steps_line=0, repetitions=reps * 4, facet=None
-                    )
+                    camera.discard_frame()
 
-                camera.discard_frame()
                 jpeg_data = camera.capture()
                 await _send_events(laserhead, None)
                 await laserhead.wait_fifo_empty()

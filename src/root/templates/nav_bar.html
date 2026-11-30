@@ -36,6 +36,10 @@
                 <button type="button" class="btn btn-sm btn-outline-info" data-bs-toggle="modal" data-bs-target="#settingsModal">
                     <i class="bi bi-gear-fill"></i> Settings
                 </button>
+
+                <button type="button" class="btn btn-sm btn-outline-secondary" data-bs-toggle="modal" data-bs-target="#logModal" title="Developer Tools (Logs, Console, Files)" aria-label="Developer Tools">
+                    <i class="bi bi-terminal"></i>
+                </button>
                 
                 <button type="button" class="btn btn-sm btn-outline-light" data-bs-toggle="modal" data-bs-target="#rebootModal" @click="resetRebootState()">
                     <i class="bi bi-arrow-counterclockwise"></i> Reboot
@@ -124,6 +128,282 @@
     </div>
 </div>
 
+<!-- Developer Tools Modal (Logs, Console, Files) -->
+<div class="modal fade" id="logModal" x-data="logViewer" tabindex="-1" aria-labelledby="logModalLabel" aria-hidden="true">
+    <div class="modal-dialog modal-xl modal-dialog-scrollable">
+        <div class="modal-content bg-dark text-light border-secondary shadow-lg">
+            <div class="modal-header border-secondary py-2 gap-2 flex-wrap">
+                <h5 class="modal-title d-flex align-items-center gap-2 me-2" id="logModalLabel">
+                    <i class="bi bi-terminal text-info"></i>
+                    <span class="fw-bold">Developer Tools</span>
+                </h5>
+                <div class="btn-group btn-group-sm" role="group" aria-label="Developer Tools Tabs">
+                    <button type="button" class="btn"
+                        :class="activeTab === 'logs' ? 'btn-info text-dark fw-bold' : 'btn-outline-secondary text-light'"
+                        @click="setTab('logs')">
+                        <i class="bi bi-list-ul me-1"></i>Logs
+                        <span class="badge bg-dark text-light ms-1 font-monospace" style="font-size: 0.65rem;"
+                            x-text="lines.length"></span>
+                    </button>
+                    <button type="button" class="btn"
+                        :class="activeTab === 'console' ? 'btn-info text-dark fw-bold' : 'btn-outline-secondary text-light'"
+                        @click="setTab('console')">
+                        <i class="bi bi-chevron-right me-1"></i>Console
+                    </button>
+                    <button type="button" class="btn"
+                        :class="activeTab === 'files' ? 'btn-info text-dark fw-bold' : 'btn-outline-secondary text-light'"
+                        @click="setTab('files')">
+                        <i class="bi bi-folder2-open me-1"></i>Files
+                    </button>
+                </div>
+                <template x-if="activeTab === 'logs'">
+                    <span class="badge font-monospace" style="font-size: 0.68rem;"
+                        :class="!autoPoll ? 'bg-secondary' : (lastSyncAt ? ((syncAgeSec === null || syncAgeSec <= 7) ? 'bg-success' : 'bg-warning text-dark') : 'bg-secondary')"
+                        x-text="!autoPoll ? (lastSyncAt ? 'Paused · ' + lastSyncTime : 'Paused') : (lastSyncAt ? (((syncAgeSec === null || syncAgeSec <= 7) ? 'Live · ' : 'Busy · ' + syncAgeSec + 's ago · ') + lastSyncTime) : 'Connecting...')"></span>
+                </template>
+                <button type="button" class="btn-close btn-close-white ms-auto" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+
+            <!-- TAB 1: LOGS -->
+            <template x-if="activeTab === 'logs'">
+                <div class="d-flex flex-column" style="min-height: 0;">
+                    <div class="modal-header border-secondary bg-black bg-opacity-25 py-2 flex-wrap gap-2">
+                        <div class="d-flex align-items-center gap-2 flex-wrap">
+                            <button type="button" class="btn btn-sm py-1 px-2"
+                                :class="copied ? 'btn-success' : 'btn-info text-dark fw-bold'"
+                                :disabled="lines.length === 0"
+                                @click="copyLogs()">
+                                <i class="bi me-1" :class="copied ? 'bi-check-lg' : 'bi-clipboard'"></i>
+                                <span x-text="copied ? 'Copied!' : 'Copy All'"></span>
+                            </button>
+                            <button type="button" class="btn btn-sm btn-outline-light py-1 px-2"
+                                :disabled="manualLoading" @click="fetchLogs(true)">
+                                <i class="bi bi-arrow-clockwise me-1"></i>Refresh
+                            </button>
+                            <button type="button" class="btn btn-sm btn-outline-danger py-1 px-2"
+                                @click="clearLogs()">
+                                <i class="bi bi-trash me-1"></i>Clear
+                            </button>
+                            <button type="button" class="btn btn-sm py-1 px-2"
+                                :class="autoPoll ? 'btn-success' : 'btn-outline-secondary'"
+                                @click="togglePoll()">
+                                <i class="bi bi-broadcast me-1"></i>Auto (5s)
+                            </button>
+                        </div>
+                        <div class="form-check form-switch ms-auto mb-0 small text-secondary">
+                            <input class="form-check-input" type="checkbox" id="logAutoScrollSwitch" x-model="autoScroll">
+                            <label class="form-check-label" for="logAutoScrollSwitch">Auto-scroll</label>
+                        </div>
+                    </div>
+                    <div class="modal-body p-0 bg-black">
+                        <template x-if="errorMsg">
+                            <div class="alert alert-danger m-2 py-1 px-2 small font-monospace" x-text="errorMsg"></div>
+                        </template>
+                        <div class="dev-log-grid dev-log-header py-1 border-bottom border-secondary bg-dark bg-opacity-75 text-secondary text-uppercase font-monospace"
+                            style="padding-left: 0.75rem; padding-right: 0.75rem; font-size: 0.68rem; letter-spacing: 0.05em;">
+                            <span>Time</span><span>Module</span><span>Level</span><span>Message</span>
+                        </div>
+                        <div x-ref="logBox" class="py-1 font-monospace"
+                            style="max-height: 56vh; min-height: 260px; overflow-y: auto; user-select: text; font-size: 0.78rem; line-height: 1.45;">
+                            <template x-if="lines.length === 0">
+                                <div class="text-secondary text-center py-5">No log entries buffered yet.</div>
+                            </template>
+                            <template x-for="entry in lines" :key="entry.seq">
+                                <div x-data="{ get p() { return formatLogParts(entry.text); } }" class="dev-log-row">
+                                    <template x-if="p.parsed">
+                                        <div class="dev-log-grid">
+                                            <span class="text-secondary" x-text="p.ts"></span>
+                                            <span class="text-info dev-log-mod" :title="p.mod" x-text="p.mod"></span>
+                                            <span :class="p.levelClass" x-text="p.level"></span>
+                                            <span class="dev-log-msg" :class="p.msgClass" x-text="p.msg"></span>
+                                        </div>
+                                    </template>
+                                    <template x-if="!p.parsed">
+                                        <div class="dev-log-msg" :class="p.msgClass" x-text="p.raw"></div>
+                                    </template>
+                                </div>
+                            </template>
+                        </div>
+                    </div>
+                </div>
+            </template>
+
+            <!-- TAB 2: PYTHON CONSOLE -->
+            <template x-if="activeTab === 'console'">
+                <div class="d-flex flex-column" style="min-height: 0;">
+                    <div class="modal-header border-secondary bg-black bg-opacity-25 py-2 flex-wrap gap-2">
+                        <span class="badge bg-warning text-dark font-monospace" style="font-size: 0.7rem;">
+                            <i class="bi bi-exclamation-triangle-fill me-1"></i>Live Server Python (sync &amp; await)
+                        </span>
+                        <div class="d-flex align-items-center gap-1 flex-wrap">
+                            <button type="button" class="btn btn-outline-secondary btn-sm py-0 px-2 font-monospace" style="font-size: 0.72rem;"
+                                @click="runCommand('gc.mem_free()')">gc.mem_free()</button>
+                            <button type="button" class="btn btn-outline-secondary btn-sm py-0 px-2 font-monospace" style="font-size: 0.72rem;"
+                                @click="runCommand('await lh.fpga_state')">await lh.fpga_state</button>
+                            <button type="button" class="btn btn-outline-secondary btn-sm py-0 px-2 font-monospace" style="font-size: 0.72rem;"
+                                @click="runCommand('lh.state[&quot;components&quot;]')">components</button>
+                            <button type="button" class="btn btn-outline-secondary btn-sm py-0 px-2 font-monospace" style="font-size: 0.72rem;"
+                                @click="runCommand('os.listdir(&quot;/&quot;)')">os.listdir("/")</button>
+                            <button type="button" class="btn btn-outline-secondary btn-sm py-0 px-2 font-monospace" style="font-size: 0.72rem;"
+                                @click="runCommand('CONFIG[&quot;calibration&quot;][&quot;facets&quot;]')">facets</button>
+                        </div>
+                        <div class="d-flex align-items-center gap-2 ms-auto">
+                            <button type="button" class="btn btn-sm py-1 px-2"
+                                :class="consoleCopied ? 'btn-success' : 'btn-outline-info'"
+                                :disabled="consoleEntries.length === 0"
+                                @click="copyConsole()">
+                                <i class="bi me-1" :class="consoleCopied ? 'bi-check-lg' : 'bi-clipboard'"></i>
+                                <span x-text="consoleCopied ? 'Copied!' : 'Copy'"></span>
+                            </button>
+                            <button type="button" class="btn btn-sm btn-outline-danger py-1 px-2"
+                                @click="clearConsole()">
+                                <i class="bi bi-trash me-1"></i>Clear
+                            </button>
+                        </div>
+                    </div>
+                    <div class="modal-body p-0 bg-black d-flex flex-column">
+                        <div x-ref="consoleBox" class="p-3 font-monospace"
+                            style="height: 46vh; min-height: 240px; overflow-y: auto; user-select: text; font-size: 0.78rem; line-height: 1.45; white-space: pre-wrap; word-break: break-word;">
+                            <template x-if="consoleEntries.length === 0">
+                                <div class="text-secondary small">
+                                    Available globals: <code>lh</code>, <code>cam</code>, <code>calibration</code>, <code>CONFIG</code>, <code>constants</code>, <code>bootlib</code>, <code>app</code>, <code>os</code>, <code>sys</code>, <code>gc</code>, <code>asyncio</code>, <code>machine</code>.<br>
+                                    Press <kbd>Enter</kbd> to run (<kbd>Shift+Enter</kbd> for newline, <kbd>&uarr;</kbd>/<kbd>&darr;</kbd> for history).
+                                </div>
+                            </template>
+                            <template x-for="item in consoleEntries" :key="item.id">
+                                <div class="mb-2 pb-2 border-bottom border-secondary border-opacity-25">
+                                    <div class="text-info" x-text="'>>> ' + item.code"></div>
+                                    <template x-if="item.output">
+                                        <div class="text-light" x-text="item.output"></div>
+                                    </template>
+                                    <template x-if="item.result !== null && item.result !== undefined">
+                                        <div class="text-success" x-text="item.result"></div>
+                                    </template>
+                                    <template x-if="item.error">
+                                        <div class="text-danger" x-text="item.error"></div>
+                                    </template>
+                                </div>
+                            </template>
+                        </div>
+                        <div class="p-2 border-top border-secondary bg-dark d-flex gap-2 align-items-end">
+                            <span class="text-info font-monospace small pb-2">&gt;&gt;&gt;</span>
+                            <textarea x-ref="consoleInput" x-model="cmdInput" rows="2"
+                                class="form-control form-control-sm bg-black text-light border-secondary font-monospace"
+                                placeholder="Python expression or await statement..."
+                                :disabled="cmdRunning"
+                                @keydown.enter="if (!$event.shiftKey) { $event.preventDefault(); runCommand(); }"
+                                @keydown.arrow-up="historyNav(-1, $event)"
+                                @keydown.arrow-down="historyNav(1, $event)"></textarea>
+                            <button type="button" class="btn btn-info text-dark fw-bold btn-sm px-3"
+                                :disabled="cmdRunning || !cmdInput.trim()"
+                                @click="runCommand()">
+                                <span x-show="!cmdRunning"><i class="bi bi-play-fill me-1"></i>Run</span>
+                                <span x-show="cmdRunning" class="spinner-border spinner-border-sm"></span>
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </template>
+
+            <!-- TAB 3: FILE BROWSER -->
+            <template x-if="activeTab === 'files'">
+                <div class="d-flex flex-column" style="min-height: 0;">
+                    <div class="modal-header border-secondary bg-black bg-opacity-25 py-2 flex-wrap gap-2">
+                        <div class="d-flex align-items-center gap-2 flex-grow-1">
+                            <button type="button" class="btn btn-sm btn-outline-light py-1 px-2"
+                                :disabled="filesLoading || filePath === '/'"
+                                @click="openParentDir()">
+                                <i class="bi bi-arrow-up me-1"></i>Up
+                            </button>
+                            <span class="font-monospace small text-info bg-black px-2 py-1 rounded border border-secondary flex-grow-1 text-truncate"
+                                x-text="filePath"></span>
+                            <button type="button" class="btn btn-sm btn-outline-light py-1 px-2"
+                                :disabled="filesLoading"
+                                @click="loadFiles(filePath)">
+                                <i class="bi bi-arrow-clockwise me-1"></i>Refresh
+                            </button>
+                        </div>
+                    </div>
+                    <div class="modal-body p-0 bg-black">
+                        <template x-if="filesError">
+                            <div class="alert alert-danger m-2 py-1 px-2 small font-monospace" x-text="filesError"></div>
+                        </template>
+                        <div class="row g-0" style="min-height: 320px;">
+                            <div class="col-md-4 border-end border-secondary" style="max-height: 58vh; overflow-y: auto;">
+                                <template x-if="filesLoading && fileEntries.length === 0">
+                                    <div class="text-secondary text-center py-4 small">Loading...</div>
+                                </template>
+                                <template x-if="!filesLoading && fileEntries.length === 0">
+                                    <div class="text-secondary text-center py-4 small">Empty directory.</div>
+                                </template>
+                                <div class="list-group list-group-flush">
+                                    <template x-for="entry in fileEntries" :key="entry.path">
+                                        <button type="button"
+                                            class="list-group-item list-group-item-action bg-dark text-light border-secondary border-opacity-50 py-2 px-3 d-flex justify-content-between align-items-center font-monospace small"
+                                            :class="selectedFile && selectedFile.path === entry.path ? 'active border-info' : ''"
+                                            @click="entry.is_dir ? loadFiles(entry.path) : openFile(entry)">
+                                            <span class="text-truncate me-2">
+                                                <i class="bi me-2" :class="entry.is_dir ? 'bi-folder-fill text-warning' : 'bi-file-earmark-code text-info'"></i>
+                                                <span x-text="entry.name"></span>
+                                            </span>
+                                            <span class="text-secondary flex-shrink-0" style="font-size: 0.7rem;"
+                                                x-text="entry.is_dir ? 'DIR' : (entry.size + ' B')"></span>
+                                        </button>
+                                    </template>
+                                </div>
+                            </div>
+                            <div class="col-md-8 d-flex flex-column bg-black" style="max-height: 58vh;">
+                                <template x-if="!selectedFile">
+                                    <div class="text-secondary text-center my-auto p-4 small">
+                                        Select a file on the left to inspect or download it.
+                                    </div>
+                                </template>
+                                <template x-if="selectedFile">
+                                    <div class="d-flex flex-column h-100">
+                                        <div class="px-3 py-2 border-bottom border-secondary bg-dark d-flex align-items-center gap-2 flex-wrap">
+                                            <span class="font-monospace small text-light text-truncate" x-text="selectedFile.path"></span>
+                                            <span class="badge bg-secondary font-monospace" style="font-size: 0.68rem;"
+                                                x-text="(fileMeta ? fileMeta.size : selectedFile.size) + ' B'"></span>
+                                            <template x-if="fileMeta && fileMeta.truncated">
+                                                <span class="badge bg-warning text-dark" style="font-size: 0.68rem;">Truncated (64 KB)</span>
+                                            </template>
+                                            <div class="ms-auto d-flex gap-2">
+                                                <template x-if="fileMeta && !fileMeta.binary">
+                                                    <button type="button" class="btn btn-sm py-0 px-2"
+                                                        :class="fileCopied ? 'btn-success' : 'btn-outline-info'"
+                                                        @click="copyFileContent()">
+                                                        <i class="bi me-1" :class="fileCopied ? 'bi-check-lg' : 'bi-clipboard'"></i>
+                                                        <span x-text="fileCopied ? 'Copied!' : 'Copy'"></span>
+                                                    </button>
+                                                </template>
+                                                <a class="btn btn-sm btn-outline-light py-0 px-2"
+                                                    :href="'/api/debug/file?path=' + encodeURIComponent(selectedFile.path) + '&amp;download=1'"
+                                                    :download="selectedFile.name">
+                                                    <i class="bi bi-download me-1"></i>Download
+                                                </a>
+                                            </div>
+                                        </div>
+                                        <template x-if="fileMeta && fileMeta.binary">
+                                            <div class="p-4 text-secondary text-center small my-auto">
+                                                Binary file (<span x-text="fileMeta.size"></span> bytes). Use Download to save it locally.
+                                            </div>
+                                        </template>
+                                        <template x-if="fileMeta && !fileMeta.binary">
+                                            <pre class="p-3 m-0 font-monospace text-light flex-grow-1"
+                                                style="overflow: auto; user-select: text; font-size: 0.76rem; line-height: 1.45; white-space: pre;"
+                                                x-text="fileContent"></pre>
+                                        </template>
+                                    </div>
+                                </template>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </template>
+        </div>
+    </div>
+</div>
+
 
 
 <style>
@@ -146,5 +426,40 @@
     }
     .nav-tabs .nav-link:hover {
         border-color: #6c757d;
+    }
+
+    .dev-log-grid {
+        display: grid;
+        grid-template-columns: 10.5rem 15.5rem 4.8rem minmax(0, 1fr);
+        column-gap: 0.75rem;
+        align-items: baseline;
+    }
+    .dev-log-row {
+        padding: 0.1rem 0.75rem;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+    }
+    .dev-log-row:hover {
+        background-color: rgba(255, 255, 255, 0.05);
+    }
+    .dev-log-mod {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    .dev-log-msg {
+        white-space: pre-wrap;
+        word-break: break-word;
+    }
+    @media (max-width: 767.98px) {
+        .dev-log-header {
+            display: none;
+        }
+        .dev-log-grid {
+            grid-template-columns: auto auto 1fr;
+            row-gap: 0.1rem;
+        }
+        .dev-log-msg {
+            grid-column: 1 / -1;
+        }
     }
 </style>

@@ -119,7 +119,7 @@
                     <h5 class="modal-title text-danger" id="jobErrorModalLabel">
                         <i class="bi bi-exclamation-triangle-fill me-2"></i>
                         <span
-                            x-text="$store.machine.estop ? 'Emergency Stop Lock' : ($store.machine.printing ? 'Print Job Failed' : 'Command Error')"></span>
+                            x-text="$store.machine.estop ? 'Emergency Stop Lock' : ($store.machine.printing ? 'Print Job Failed' : 'System / Command Error')"></span>
                     </h5>
                     <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"
                         aria-label="Close"></button>
@@ -141,6 +141,11 @@
                         @click="resetEstop()" data-bs-dismiss="modal">
                         <i class="bi bi-arrow-counterclockwise me-1"></i> Reset E-Stop
                     </button>
+                    <button type="button" class="btn btn-outline-warning" :disabled="rebooting"
+                        @click="if (confirm('Reboot the Hexastorm controller?')) confirmReboot()">
+                        <i class="bi bi-power me-1"></i>
+                        <span x-text="rebooting ? ('Rebooting (' + countdown + 's)...') : 'Reboot System'"></span>
+                    </button>
                     <button type="button" class="btn btn-danger px-4" data-bs-dismiss="modal">
                         <i class="bi bi-check-lg me-1"></i> Dismiss
                     </button>
@@ -149,7 +154,7 @@
         </div>
     </div>
 
-    <script src="static/home.js?v=5"></script>
+    <script src="static/home.js?v=11"></script>
     {% include 'base_footer.html' %}
 </body>
 

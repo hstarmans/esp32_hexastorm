@@ -22,6 +22,42 @@ if constants.ESP32:
 _logging_configured = False
 logger = logging.getLogger(__name__)
 
+LOG_BUFFER_MAX = 200
+LOG_LINE_MAX_CHARS = 300
+_log_buffer: "list[tuple[int, str]]" = []
+_log_seq = 0
+
+
+class RingBufferHandler(logging.Handler):
+    """In-memory ring-buffer logging handler exposed to the web UI."""
+
+    def emit(self, record):
+        global _log_seq
+        if record.levelno < self.level:
+            return
+        try:
+            msg = self.format(record)
+        except Exception:  # noqa: BLE001
+            return
+        if len(msg) > LOG_LINE_MAX_CHARS:
+            msg = msg[: LOG_LINE_MAX_CHARS - 3] + "..."
+        _log_seq += 1
+        _log_buffer.append((_log_seq, msg))
+        if len(_log_buffer) > LOG_BUFFER_MAX:
+            del _log_buffer[:-LOG_BUFFER_MAX]
+
+
+def get_log_entries(since: int = 0) -> "tuple[list[tuple[int, str]], int]":
+    """Return buffered ``(seq, line)`` entries strictly newer than ``since``."""
+    entries = [entry for entry in _log_buffer if entry[0] > since]
+    return entries, _log_seq
+
+
+def clear_log_buffer() -> int:
+    """Clear the in-memory log buffer and return the current sequence number."""
+    _log_buffer.clear()
+    return _log_seq
+
 
 def wrapper_esp32(res=None):
     def decorator(func):
@@ -105,14 +141,17 @@ def set_log_level(level):
     if not _logging_configured:
         if root_logger.hasHandlers():
             root_logger.handlers.clear()
-        # Create a handler to direct logs (usually to the console/stdout)
-        handler = logging.StreamHandler()
-        # streamhandler does not support filename and lineno
         formatter = logging.Formatter(
             "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
         )
+        # Stream logs to USB serial console AND retain recent lines in RAM for the GUI
+        handler = logging.StreamHandler()
         handler.setFormatter(formatter)
         root_logger.addHandler(handler)
+
+        ring_handler = RingBufferHandler()
+        ring_handler.setFormatter(formatter)
+        root_logger.addHandler(ring_handler)
         _logging_configured = True
 
 
@@ -275,6 +314,16 @@ async def update_firmware(force=False):
         return True
 
 
+def _disable_wifi_powersave(wlan) -> None:
+    """Disable ESP32 Wi-Fi modem power-save so HTTP/SSE stays responsive."""
+    pm_none = getattr(wlan, "PM_NONE", getattr(network.WLAN, "PM_NONE", None))
+    if pm_none is not None:
+        try:
+            wlan.config(pm=pm_none)
+        except (ValueError, OSError):
+            pass
+
+
 @wrapper_esp32(res=False)
 async def connect_wifi(force=False, create_ap=True):
     """
@@ -290,6 +339,7 @@ async def connect_wifi(force=False, create_ap=True):
     ap = network.WLAN(network.AP_IF)
     wlan.active(True)
     wlan.config(reconnects=False)
+    _disable_wifi_powersave(wlan)
 
     wifi_login = constants.CONFIG.get("wifi_login", {})
 
@@ -327,6 +377,7 @@ async def connect_wifi(force=False, create_ap=True):
 
     if made_connection:
         ap.active(False)
+        _disable_wifi_powersave(wlan)
         logger.info(f"Network config {wlan.ifconfig()}")
     elif create_ap:
         wlan.active(False)
@@ -402,13 +453,9 @@ def check_crash_loop_rtc():
 def mark_boot_successfull():
     """Clear the crash counter."""
     global SAFE_MODE
-    rtc = machine.RTC()
-    prev = rtc.memory()
-    rtc.memory(b"0")
+    machine.RTC().memory(b"0")
     SAFE_MODE = False
-    logger.info(
-        f"System stable. Clearing RTC crash counter (was {prev!r} -> b'0')."
-    )
+    logger.info("System stable. RTC boot counter reset to 0.")
 
 
 @wrapper_esp32()

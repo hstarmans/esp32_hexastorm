@@ -63,6 +63,7 @@ class AnalysisModeContext:
         self.controller.reconfigure(
             frame_size=self.target_frame_size,
             pixel_format=self.target_pixel_format,
+            fb_count=1,
         )
         self.controller.set_exposure_ms(self.controller.exposure_ms)
         return self.controller
@@ -72,6 +73,7 @@ class AnalysisModeContext:
             self.controller.reconfigure(
                 frame_size=self.prev_frame_size,
                 pixel_format=self.prev_pixel_format,
+                fb_count=self.controller.web_fb_count,
             )
             self.controller.set_exposure_ms(self.controller.exposure_ms)
         except Exception as e:  # noqa: BLE001
@@ -111,6 +113,11 @@ class CameraController:
         self.exposure_ms = self.settings["exposure_ms"]
         self.current_frame_size = self.settings.get("frame_size", FrameSize.UXGA)
         self.current_pixel_format = self.settings.get("pixel_format", PixelFormat.JPEG)
+        self.web_fb_count = (
+            max(2, int(self.settings.get("fb_count", 1)))
+            if self.settings.get("grab_mode") == GrabMode.LATEST
+            else int(self.settings.get("fb_count", 1))
+        )
 
         # Camera must be initialized immediately - it must not be None
         self.init_camera()
@@ -293,7 +300,7 @@ class CameraController:
                 pixel_format=self.settings["pixel_format"],
                 frame_size=self.settings["frame_size"],
                 jpeg_quality=self.settings["jpeg_quality"],
-                fb_count=self.settings["fb_count"],
+                fb_count=self.web_fb_count,
                 grab_mode=self.settings["grab_mode"],
                 reset_pin=self.reset_pin,
                 powerdown_pin=self.pwdn_pin,

@@ -1249,20 +1249,28 @@ def test_scan_visibility_ignores_isolated_coarse_glitch(monkeypatch):
 
 
 def test_camera_snapshot_dark_skips_preview_dots(monkeypatch):
-    """Verify GET /api/camera/snapshot?dark=1 captures directly without preview dots."""
+    """Verify GET /api/camera/snapshot?dark=1 flushes stale DMA frame and skips preview."""
     from control import webapp
 
-    calls = {"preview": 0, "direct": 0}
+    events = []
+    calls = {"preview": 0, "direct": 0, "discard": 0}
 
     async def _fake_preview(_lh, _cam):
         calls["preview"] += 1
+        events.append("preview")
         return b"\xff\xd8preview\xff\xd9"
+
+    def _fake_discard():
+        calls["discard"] += 1
+        events.append("discard")
 
     def _fake_direct():
         calls["direct"] += 1
+        events.append("capture")
         return b"\xff\xd8dark\xff\xd9"
 
     monkeypatch.setattr(webapp, "capture_jpeg_with_preview", _fake_preview)
+    monkeypatch.setattr(webapp.camera, "discard_frame", _fake_discard)
     monkeypatch.setattr(webapp.camera, "capture", _fake_direct)
 
     async def run():
@@ -1279,6 +1287,474 @@ def test_camera_snapshot_dark_skips_preview_dots(monkeypatch):
         res_norm = await client.get("/api/camera/snapshot")
         assert res_norm.status_code == 200
         assert _body(res_norm) == b"\xff\xd8preview\xff\xd9"
-        assert calls == {"preview": 1, "direct": 1}
+        assert calls == {"preview": 1, "direct": 1, "discard": 1}
+        assert events == ["discard", "capture", "preview"]
 
     asyncio.run(run())
+
+
+def test_camera_web_mode_uses_double_buffer_and_analysis_mode_uses_single(
+    monkeypatch,
+):
+    """Verify web mode uses fb_count=2 with GrabMode.LATEST and analysis_mode switches 2->1->2."""
+    from control import calibration
+    from control.camera import FrameSize, GrabMode, PixelFormat, camera
+
+    assert camera.settings.get("grab_mode") == GrabMode.LATEST
+    assert camera.web_fb_count == 2
+
+    reconfig_calls = []
+    orig_reconfigure = camera.reconfigure
+
+    def _spy_reconfigure(**kwargs):
+        reconfig_calls.append(kwargs)
+        return orig_reconfigure(**kwargs)
+
+    monkeypatch.setattr(camera, "reconfigure", _spy_reconfigure)
+
+    with camera.analysis_mode(
+        frame_size=FrameSize.SVGA, pixel_format=PixelFormat.GRAYSCALE
+    ):
+        pass
+
+    assert len(reconfig_calls) == 2
+    assert reconfig_calls[0]["fb_count"] == 1
+    assert reconfig_calls[1]["fb_count"] == 2
+
+    # When bounds preview is disabled, live view reads the latest buffered frame directly
+    order = []
+
+    class _DummyCam:
+        def discard_frame(self):
+            order.append("discard")
+
+        def capture(self):
+            order.append("capture")
+            return b"\xff\xd8fresh\xff\xd9"
+
+    monkeypatch.setattr(calibration, "_bounds_active", False)
+    data = asyncio.run(calibration.capture_jpeg_with_preview(None, _DummyCam()))
+    assert data == b"\xff\xd8fresh\xff\xd9"
+    assert order == ["capture"]
+
+
+def test_capture_jpeg_with_preview_double_buffer_discards_two_frames_and_tops_up(
+    monkeypatch,
+):
+    """Verify web_fb_count=2 preview discards 2 DMA frames and tops up FIFO before capture."""
+    from control import calibration, constants
+
+    calls: list[tuple[Any, ...]] = []
+    write_reps: list[int] = []
+
+    class _FakeCfg:
+        laser_timing = {
+            "bitsinscanline": 560,
+            "scanline_ticks": 42000,
+            "rpm": 3000,
+            "facets": 4,
+        }
+
+    class _DummyLaserhead:
+        cfg = _FakeCfg()
+
+        async def synchronize(self, value=True):
+            calls.append(("sync", value))
+            return True
+
+        async def enable_comp(self, **kwargs):
+            calls.append(("enable_comp", kwargs.get("synchronize")))
+
+        async def remap(self, facet_id=0):
+            return int(facet_id)
+
+        async def write_events(self, events, steps_line=0, repetitions=1, facet=None):
+            calls.append(("write_events", bool(events)))
+            if events:
+                write_reps.append(int(repetitions))
+
+        async def wait_fifo_empty(self):
+            calls.append(("wait_fifo_empty",))
+
+        def flush(self):
+            calls.append(("flush",))
+
+    class _DummyCam:
+        web_fb_count = 2
+
+        def discard_frame(self):
+            calls.append(("discard_frame",))
+
+        def capture(self):
+            calls.append(("capture",))
+            return b"\xff\xd8full_preview\xff\xd9"
+
+    monkeypatch.setattr(constants, "ESP32", True)
+    monkeypatch.setattr(calibration, "_bounds_active", True)
+    monkeypatch.setattr(calibration, "_preview_facet", None)
+    try:
+        data = asyncio.run(
+            calibration.capture_jpeg_with_preview(_DummyLaserhead(), _DummyCam())
+        )
+    finally:
+        calibration._bounds_active = False
+
+    assert data == b"\xff\xd8full_preview\xff\xd9"
+    assert calls == [
+        ("sync", True),
+        ("enable_comp", True),
+        ("write_events", True),
+        ("discard_frame",),
+        ("discard_frame",),
+        ("write_events", True),
+        ("capture",),
+        ("write_events", False),
+        ("wait_fifo_empty",),
+        ("sync", False),
+        ("enable_comp", False),
+    ]
+    # Top-up burst must exceed the initial burst since it covers measured_capture_ms=650ms
+    assert len(write_reps) == 2
+    assert write_reps[1] > write_reps[0]
+
+
+def test_pattern_error_resolves_180deg_flipped_vertical_camera(monkeypatch):
+    """Verify -89 deg vertical camera does not trigger +180 deg sign-inversion in Scan."""
+    from camera import Camera as MockCamera
+    from control import calibration, constants
+    from control.camera import camera as cam_ctrl
+    from control.laserhead import laserhead as lh
+
+    orig_cal = json.loads(json.dumps(constants.CONFIG["calibration"]))
+    monkeypatch.setattr(MockCamera, "mock_rotation_deg", -89.0)
+    monkeypatch.setattr(
+        MockCamera,
+        "mock_facet_offsets_um",
+        {
+            0: (22.0, 32.0),
+            1: (57.0, -15.0),
+            2: (-23.0, -62.0),
+            3: (-130.0, 15.0),
+        },
+    )
+    # 600px vertical SVGA height is 2.64 mm; [220, 340] keeps all 6 dots inside sensor FOV
+    monkeypatch.setitem(constants.CONFIG["calibration"], "visible_pixels", [220, 340])
+    monkeypatch.setattr(calibration, "update_config", lambda: None)
+
+    try:
+        report = asyncio.run(
+            calibration.run_pattern_error(
+                lh,
+                cam_ctrl,
+                num_dots=6,
+                calibrate_first=True,
+                exposures_2d=2,
+                verify_before_2d=False,
+            )
+        )
+    finally:
+        constants.CONFIG["calibration"].clear()
+        constants.CONFIG["calibration"].update(orig_cal)
+
+    assert report["status"] == "success"
+    assert abs(report["facets"][0]["rotation_deg"] - (-89.0)) < 1.0
+    assert report["passed"] is True
+    assert report["max_error_after_um"] < 15.0
+
+
+def test_manual_laser_and_prism_toggle_disables_preview_dots():
+    """Verify toggling motor or laser manually disables Preview Dots automatically."""
+    from control import calibration, webapp
+
+    async def run():
+        client = TestClient(app)
+        await client.post(
+            "/",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            body="password=hex",
+        )
+        try:
+            calibration.set_bounds_preview(webapp.laserhead, enabled=True, facet="all")
+            assert calibration.is_bounds_active() is True
+            res_prism = await client.post("/control/prism")
+            assert res_prism.status_code == 200
+            assert calibration.is_bounds_active() is False
+
+            calibration.set_bounds_preview(webapp.laserhead, enabled=True, facet="all")
+            assert calibration.is_bounds_active() is True
+            res_laser = await client.post("/control/laser")
+            assert res_laser.status_code == 200
+            assert calibration.is_bounds_active() is False
+        finally:
+            calibration.set_bounds_preview(webapp.laserhead, enabled=False)
+            if webapp.laserhead.state["components"]["laser"]:
+                await webapp.laserhead.toggle_laser()
+            if webapp.laserhead.state["components"]["rotating"]:
+                await webapp.laserhead.toggle_prism()
+
+    asyncio.run(run())
+
+
+def test_camera_snapshot_sync_error_disables_preview_and_returns_message(monkeypatch):
+    """Verify snapshot sync error disables Preview Dots and returns clean 500 text."""
+    from control import calibration, webapp
+
+    async def _fail_preview(_lh, _cam):
+        raise RuntimeError(
+            "Laser synchronization failed: photodiode lock could not be established."
+        )
+
+    monkeypatch.setattr(webapp, "capture_jpeg_with_preview", _fail_preview)
+
+    async def run():
+        client = TestClient(app)
+        await client.post(
+            "/",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            body="password=hex",
+        )
+        try:
+            calibration.set_bounds_preview(webapp.laserhead, enabled=True, facet="all")
+            assert calibration.is_bounds_active() is True
+            res = await client.get("/api/camera/snapshot")
+            assert res.status_code == 500
+            assert b"photodiode lock could not be established" in _body(res)
+            assert calibration.is_bounds_active() is False
+        finally:
+            calibration.set_bounds_preview(webapp.laserhead, enabled=False)
+
+    asyncio.run(run())
+
+
+def test_log_ring_buffer_and_api_endpoints():
+    """Verify RingBufferHandler caps lines at LOG_BUFFER_MAX and /api/logs serves slices."""
+    import logging
+
+    from control import bootlib
+
+    test_logger = logging.getLogger("test.logs")
+    prev_level = test_logger.level
+    test_logger.setLevel(logging.INFO)
+    ring = bootlib.RingBufferHandler()
+    ring.setFormatter(
+        logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+    )
+    test_logger.addHandler(ring)
+    bootlib.clear_log_buffer()
+
+    async def run():
+        client = TestClient(app)
+        await client.post(
+            "/",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            body="password=hex",
+        )
+
+        # Exceed LOG_BUFFER_MAX to confirm ring-buffer trimming works
+        total_msgs = bootlib.LOG_BUFFER_MAX + 15
+        for idx in range(total_msgs):
+            test_logger.info(f"msg-{idx}")
+
+        res_all = await client.get("/api/logs")
+        assert res_all.status_code == 200
+        data_all = _json(res_all)
+        assert len(data_all["lines"]) == bootlib.LOG_BUFFER_MAX
+        assert "msg-15" in data_all["lines"][0]["text"]
+        seq_mid = data_all["seq"]
+
+        test_logger.warning("msg-new-after")
+        res_inc = await client.get(f"/api/logs?since={seq_mid}")
+        assert res_inc.status_code == 200
+        data_inc = _json(res_inc)
+        assert len(data_inc["lines"]) == 1
+        assert "msg-new-after" in data_inc["lines"][0]["text"]
+
+        res_clr = await client.post("/api/logs/clear")
+        assert res_clr.status_code == 200
+        res_empty = await client.get("/api/logs")
+        assert _json(res_empty)["lines"] == []
+
+    try:
+        asyncio.run(run())
+    finally:
+        test_logger.removeHandler(ring)
+        test_logger.setLevel(prev_level)
+        bootlib.clear_log_buffer()
+
+
+def test_notify_listeners_increments_state_version():
+    """Verify notify_listeners() monotonically increments _state_version for SSE."""
+    from control.laserhead.base import BaseLaserhead
+
+    lh = BaseLaserhead()
+    v0 = lh._state_version
+    asyncio.run(lh.notify_listeners())
+    asyncio.run(lh.notify_listeners())
+    assert lh._state_version == v0 + 2
+
+
+def test_debug_console_exec_sync_async_and_print(monkeypatch):
+    """Verify /api/debug/exec handles sync/async code, print capture, state, errors, and printing guard."""
+    import json
+
+    async def run():
+        client = TestClient(app)
+        await client.post(
+            "/",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            body="password=hex",
+        )
+
+        async def post_code(code: str):
+            return await client.post(
+                "/api/debug/exec",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"code": code}),
+            )
+
+        res_expr = await post_code("2 + 3 * 4")
+        assert res_expr.status_code == 200
+        d_expr = _json(res_expr)
+        assert d_expr["ok"] is True
+        assert d_expr["result"] == "14"
+
+        res_print = await post_code("print('hello-dbg', 123)")
+        assert res_print.status_code == 200
+        d_print = _json(res_print)
+        assert d_print["ok"] is True
+        assert d_print["output"] == "hello-dbg 123\n"
+        assert d_print["result"] is None
+
+        # Variables persist across invocations in the console namespace
+        res_set = await post_code("dbg_val = 41")
+        assert _json(res_set)["ok"] is True
+        res_get = await post_code("dbg_val + 1")
+        assert _json(res_get)["result"] == "42"
+
+        # Await expression and await statement forms
+        res_await_expr = await post_code("(await asyncio.sleep(0)) or 'async-ok'")
+        assert res_await_expr.status_code == 200
+        d_await = _json(res_await_expr)
+        assert d_await["ok"] is True
+        assert d_await["result"] == "'async-ok'"
+
+        res_await_stmt = await post_code(
+            "_ = await asyncio.sleep(0)\nprint('awaited-stmt')"
+        )
+        assert res_await_stmt.status_code == 200
+        assert _json(res_await_stmt)["output"] == "awaited-stmt\n"
+
+        # Runtime and syntax errors return HTTP 200 with ok=False and traceback/error
+        res_err = await post_code("1 / 0")
+        assert res_err.status_code == 200
+        d_err = _json(res_err)
+        assert d_err["ok"] is False
+        assert "ZeroDivisionError" in (d_err["error"] or "")
+
+        res_empty = await post_code("   ")
+        assert res_empty.status_code == 400
+
+        # Guard refuses console execution while printing
+        from control import webapp as webapp_mod
+
+        monkeypatch.setitem(webapp_mod.laserhead.state, "printing", True)
+        res_busy = await post_code("1 + 1")
+        assert res_busy.status_code == 409
+
+    asyncio.run(run())
+
+
+def test_debug_file_browser_and_traversal_guard():
+    """Verify /api/debug/files and /api/debug/file list/read/download safely and reject '..'."""
+    import json
+
+    async def run():
+        client = TestClient(app)
+        await client.post(
+            "/",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            body="password=hex",
+        )
+
+        res_list = await client.get("/api/debug/files?path=/")
+        assert res_list.status_code == 200
+        d_list = _json(res_list)
+        assert d_list["path"] == "/"
+        names = {e["name"]: e for e in d_list["entries"]}
+        assert "config.json" in names
+        assert names["config.json"]["is_dir"] is False
+        assert names["config.json"]["size"] > 0
+
+        res_file = await client.get("/api/debug/file?path=/config.json")
+        assert res_file.status_code == 200
+        d_file = _json(res_file)
+        assert d_file["path"] == "/config.json"
+        assert d_file["binary"] is False
+        parsed = json.loads(d_file["content"])
+        assert "calibration" in parsed
+
+        res_dl = await client.get("/api/debug/file?path=/config.json&download=1")
+        assert res_dl.status_code == 200
+        assert b"calibration" in _body(res_dl)
+
+        # Directory traversal and invalid file path checks
+        assert (
+            await client.get("/api/debug/files?path=/../control")
+        ).status_code == 400
+        assert (
+            await client.get("/api/debug/file?path=/../../etc/passwd")
+        ).status_code == 400
+        assert (await client.get("/api/debug/file?path=/")).status_code == 400
+
+    asyncio.run(run())
+
+
+def test_sse_push_logs_helper():
+    """Verify _push_sse_logs emits event='logs' only when new ring-buffer lines arrive."""
+    import logging
+
+    from control import bootlib, webapp
+
+    test_logger = logging.getLogger("test.sse_logs")
+    prev_level = test_logger.level
+    test_logger.setLevel(logging.INFO)
+    ring = bootlib.RingBufferHandler()
+    test_logger.addHandler(ring)
+    seq0 = bootlib.clear_log_buffer()
+
+    sent = []
+
+    class FakeSSE:
+        async def send(self, data, event=None):
+            sent.append((event, data))
+
+    async def run():
+        fake = FakeSSE()
+        seq1 = await webapp._push_sse_logs(fake, seq0)
+        assert seq1 == seq0
+        assert sent == []
+
+        test_logger.info("sse-line-1")
+        test_logger.warning("sse-line-2")
+        seq2 = await webapp._push_sse_logs(fake, seq1)
+        assert seq2 > seq1
+        assert len(sent) == 1
+        ev, payload = sent[0]
+        assert ev == "logs"
+        assert payload["seq"] == seq2
+        assert [item["text"] for item in payload["lines"]] == [
+            "sse-line-1",
+            "sse-line-2",
+        ]
+
+        # Calling again with updated seq should emit nothing
+        seq3 = await webapp._push_sse_logs(fake, seq2)
+        assert seq3 == seq2
+        assert len(sent) == 1
+
+    try:
+        asyncio.run(run())
+    finally:
+        test_logger.removeHandler(ring)
+        test_logger.setLevel(prev_level)
+        bootlib.clear_log_buffer()

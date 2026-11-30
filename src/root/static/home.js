@@ -993,94 +993,1152 @@ document.addEventListener("alpine:init", () => {
     }));
 
     // 8. CAMERA & CALIBRATION PANEL LOGIC
-    Alpine.data("cameraPanel", () => ({
-        imgUrl: '',
-        currentBlobUrl: '',
-        autoRefresh: false,
-        intervalId: null,
-        refreshInterval: 5,
-        loading: false,
-        errorMsg: null,
-        lastUpdated: 'Not yet captured',
+    Alpine.data("cameraPanel", () => {
+        /** @type {Uint8ClampedArray | null} */
+        let rawPixels = null;
+        /** @type {Uint8ClampedArray | null} */
+        let darkPixels = null;
+        /** @type {Uint8Array | null} */
+        let darkLut = null;
+        /** @type {HTMLCanvasElement | null} */
+        let offCanvas = null;
+        /** @type {CanvasRenderingContext2D | null} */
+        let offCtx = null;
+        /** @type {ImageData | null} */
+        let outImg = null;
+        /** @type {{x: number, y: number, sl: number, st: number, moved: boolean} | null} */
+        let dragStart = null;
+        /** @type {number | null} */
+        let autoTimer = null;
+        let autoSeq = 0;
 
-        async refresh() {
-            if (this.loading) return;
-            this.loading = true;
-            this.errorMsg = null;
-            try {
-                const res = await fetch('/api/camera/snapshot?t=' + Date.now());
-                if (!res.ok) {
-                    const txt = await res.text();
-                    this.errorMsg = txt || ('Camera error (HTTP ' + res.status + ')');
+        const buildDarkLut = () => {
+            const lut = new Uint8Array(256);
+            for (let d = 0; d < 256; d++) {
+                lut[d] = d > 12 ? Math.min(255, d + Math.ceil(d * 0.12) + 4) : d;
+            }
+            return lut;
+        };
+
+        /** @param {number} w @param {number} h */
+        const getOffscreen = (w, h) => {
+            if (!offCanvas) {
+                offCanvas = document.createElement('canvas');
+                offCtx = offCanvas.getContext('2d', { willReadFrequently: true });
+            }
+            if (offCanvas.width !== w || offCanvas.height !== h) {
+                offCanvas.width = w;
+                offCanvas.height = h;
+            }
+            return offCtx;
+        };
+
+        /** @param {Blob} blob */
+        const decodeBlobPixels = async (blob) => {
+            if (typeof createImageBitmap === 'function') {
+                const bitmap = await createImageBitmap(blob);
+                try {
+                    const w = bitmap.width || 1600;
+                    const h = bitmap.height || 1200;
+                    const ctx = getOffscreen(w, h);
+                    if (!ctx) throw new Error('Could not initialize 2D canvas context');
+                    ctx.drawImage(bitmap, 0, 0);
+                    return { w, h, pixels: ctx.getImageData(0, 0, w, h).data };
+                } finally {
+                    bitmap.close();
+                }
+            }
+            return new Promise((resolve, reject) => {
+                const url = URL.createObjectURL(blob);
+                const img = new Image();
+                img.onload = () => {
+                    const w = img.naturalWidth || 1600;
+                    const h = img.naturalHeight || 1200;
+                    const ctx = getOffscreen(w, h);
+                    if (!ctx) {
+                        URL.revokeObjectURL(url);
+                        reject(new Error('Could not initialize 2D canvas context'));
+                        return;
+                    }
+                    ctx.drawImage(img, 0, 0);
+                    const pixels = ctx.getImageData(0, 0, w, h).data;
+                    URL.revokeObjectURL(url);
+                    resolve({ w, h, pixels });
+                };
+                img.onerror = () => {
+                    URL.revokeObjectURL(url);
+                    reject(new Error('Failed to decode JPEG frame'));
+                };
+                img.src = url;
+            });
+        };
+
+        /**
+         * @param {Uint8ClampedArray} raw
+         * @param {Uint8ClampedArray | null} dark
+         * @param {Uint8Array | null} lut
+         * @param {number} len
+         */
+        const estimateFloor = (raw, dark, lut, len) => {
+            const histR = new Uint32Array(256);
+            const histG = new Uint32Array(256);
+            const histB = new Uint32Array(256);
+            let samples = 0;
+            for (let i = 0; i < len; i += 64) {
+                let r = raw[i];
+                let g = raw[i + 1];
+                let b = raw[i + 2];
+                if (dark && lut) {
+                    const sr = lut[dark[i]];
+                    const sg = lut[dark[i + 1]];
+                    const sb = lut[dark[i + 2]];
+                    r = r > sr ? r - sr : 0;
+                    g = g > sg ? g - sg : 0;
+                    b = b > sb ? b - sb : 0;
+                }
+                histR[r]++;
+                histG[g]++;
+                histB[b]++;
+                samples++;
+            }
+            const target = Math.floor(samples * 0.96);
+            /** @param {Uint32Array} hist */
+            const pct = (hist) => {
+                let acc = 0;
+                for (let v = 0; v < 256; v++) {
+                    acc += hist[v];
+                    if (acc >= target) return v;
+                }
+                return 0;
+            };
+            const pad = dark ? 3 : 6;
+            return [pct(histR) + pad, pct(histG) + pad, pct(histB) + pad];
+        };
+
+        const isCalibrationBusy = () => {
+            // @ts-ignore
+            return Boolean(Alpine.store('machine')?.calibration?.task?.running);
+        };
+
+        return {
+            hasImage: false,
+            hasDark: false,
+            subtractDark: false,
+            denoise: true,
+            darkLoading: false,
+            autoRefresh: false,
+            refreshInterval: 5,
+            loading: false,
+            errorMsg: /** @type {string | null} */ (null),
+            lastUpdated: 'Not yet captured',
+            zoom: 1,
+            boost: 1,
+            measureMode: false,
+            measurePts: /** @type {Array<{fx: number, fy: number, xPx: number, yPx: number}>} */ ([]),
+            imgNaturalW: 1600,
+            imgNaturalH: 1200,
+            darkW: 0,
+            darkH: 0,
+            baseW: 586,
+            baseH: 440,
+
+            updateBaseSize() {
+                // @ts-ignore
+                const vp = this.$refs.camViewport;
+                const maxW = vp ? Math.max(240, vp.clientWidth - 20) : 640;
+                const maxH = 440;
+                const scale = Math.min(maxW / this.imgNaturalW, maxH / this.imgNaturalH);
+                this.baseW = Math.max(120, Math.round(this.imgNaturalW * scale));
+                this.baseH = Math.max(90, Math.round(this.imgNaturalH * scale));
+            },
+
+            /** @param {number} z */
+            setZoom(z, focusFx = null, focusFy = null) {
+                // @ts-ignore
+                const vp = this.$refs.camViewport;
+                const prevW = this.baseW * this.zoom;
+                const prevH = this.baseH * this.zoom;
+                let fx = focusFx;
+                let fy = focusFy;
+                if ((fx === null || fy === null) && vp && prevW > 0 && prevH > 0) {
+                    // @ts-ignore
+                    fx = Math.min(1, Math.max(0, (vp.scrollLeft + vp.clientWidth / 2) / prevW));
+                    // @ts-ignore
+                    fy = Math.min(1, Math.max(0, (vp.scrollTop + vp.clientHeight / 2) / prevH));
+                }
+                this.zoom = z;
+                // @ts-ignore
+                this.$nextTick(() => {
+                    if (!vp) return;
+                    if (z === 1) {
+                        vp.scrollLeft = 0;
+                        vp.scrollTop = 0;
+                    } else if (fx !== null && fy !== null) {
+                        const newW = this.baseW * z;
+                        const newH = this.baseH * z;
+                        vp.scrollLeft = Math.max(0, Math.round(fx * newW - vp.clientWidth / 2));
+                        vp.scrollTop = Math.max(0, Math.round(fy * newH - vp.clientHeight / 2));
+                    }
+                });
+            },
+
+            resetView() {
+                this.zoom = 1;
+                this.boost = 1;
+                // @ts-ignore
+                this.$nextTick(() => {
+                    // @ts-ignore
+                    const vp = this.$refs.camViewport;
+                    if (vp) {
+                        vp.scrollLeft = 0;
+                        vp.scrollTop = 0;
+                    }
+                });
+            },
+
+            pixelPitchUm() {
+                return this.imgNaturalW >= 1200 ? 2.2 : 4.4;
+            },
+
+            /** @param {MouseEvent} event */
+            startDrag(event) {
+                if (this.measureMode || this.zoom <= 1 || event.button !== 0) return;
+                // @ts-ignore
+                const vp = this.$refs.camViewport;
+                if (!vp) return;
+                dragStart = {
+                    x: event.clientX,
+                    y: event.clientY,
+                    sl: vp.scrollLeft,
+                    st: vp.scrollTop,
+                    moved: false
+                };
+            },
+
+            /** @param {MouseEvent} event */
+            onDrag(event) {
+                if (!dragStart) return;
+                // @ts-ignore
+                const vp = this.$refs.camViewport;
+                if (!vp) return;
+                const dx = event.clientX - dragStart.x;
+                const dy = event.clientY - dragStart.y;
+                if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+                    dragStart.moved = true;
+                }
+                if (dragStart.moved) {
+                    vp.scrollLeft = dragStart.sl - dx;
+                    vp.scrollTop = dragStart.st - dy;
+                }
+            },
+
+            endDrag() {
+                if (dragStart && dragStart.moved) {
+                    setTimeout(() => { dragStart = null; }, 0);
+                } else {
+                    dragStart = null;
+                }
+            },
+
+            /** @param {MouseEvent} event */
+            handleImageClick(event) {
+                if (dragStart && dragStart.moved) return;
+                // @ts-ignore
+                const stage = this.$refs.camStage;
+                if (!stage) return;
+                const rect = stage.getBoundingClientRect();
+                if (!rect.width || !rect.height) return;
+                const fx = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+                const fy = Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height));
+                if (this.measureMode) {
+                    const pt = {
+                        fx,
+                        fy,
+                        xPx: fx * this.imgNaturalW,
+                        yPx: fy * this.imgNaturalH
+                    };
+                    this.measurePts = this.measurePts.length >= 2 ? [pt] : [...this.measurePts, pt];
+                } else if (this.zoom === 1) {
+                    // @ts-ignore
+                    this.setZoom(4, fx, fy);
+                }
+            },
+
+            measurementStats() {
+                if (this.measurePts.length !== 2) return null;
+                const [a, b] = this.measurePts;
+                const pitch = this.pixelPitchUm();
+                const dxUm = (b.xPx - a.xPx) * pitch;
+                const dyUm = (b.yPx - a.yPx) * pitch;
+                const distUm = Math.hypot(dxUm, dyUm);
+                return {
+                    dxUm: dxUm.toFixed(1),
+                    dyUm: dyUm.toFixed(1),
+                    distUm: distUm.toFixed(1),
+                    pass: distUm <= 30.0
+                };
+            },
+
+            renderProcessed() {
+                // @ts-ignore
+                const canvas = this.$refs.camCanvas;
+                const raw = rawPixels;
+                if (!canvas || !raw) return;
+                const w = this.imgNaturalW;
+                const h = this.imgNaturalH;
+                if (canvas.width !== w || canvas.height !== h) {
+                    canvas.width = w;
+                    canvas.height = h;
+                }
+                const ctx = canvas.getContext('2d');
+                if (!ctx) return;
+                if (!outImg || outImg.width !== w || outImg.height !== h) {
+                    outImg = ctx.createImageData(w, h);
+                }
+                const dst = outImg.data;
+                const n = raw.length;
+                const useDark = Boolean(this.subtractDark && darkPixels && darkLut && this.darkW === w && this.darkH === h);
+                const dark = useDark ? darkPixels : null;
+                const lut = useDark ? darkLut : null;
+                const gain = this.boost > 1 ? this.boost : 1;
+
+                if (!this.denoise && !useDark && gain === 1) {
+                    dst.set(raw);
+                    ctx.putImageData(outImg, 0, 0);
                     return;
                 }
-                const blob = await res.blob();
-                if (this.currentBlobUrl) {
-                    URL.revokeObjectURL(this.currentBlobUrl);
+
+                const applyDenoise = Boolean(this.denoise);
+                const [fr, fg, fb] = applyDenoise ? estimateFloor(raw, dark, lut, n) : [0, 0, 0];
+                const rowBytes = w * 4;
+                const haloOff = rowBytes * 3;
+                /** @param {number} off */
+                const isHaloMagenta = (off) =>
+                    (raw[off] - raw[off + 1]) > 20 && (raw[off + 2] - raw[off + 1]) > 20;
+
+                for (let y = 0; y < h; y++) {
+                    const rowOff = y * rowBytes;
+                    const inY = y >= 3 && y < h - 3;
+                    for (let x = 0; x < w; x++) {
+                        const i = rowOff + x * 4;
+                        let r = raw[i];
+                        let g = raw[i + 1];
+                        let b = raw[i + 2];
+
+                        if (dark && lut) {
+                            const sr = lut[dark[i]];
+                            const sg = lut[dark[i + 1]];
+                            const sb = lut[dark[i + 2]];
+                            r = r > sr ? r - sr : 0;
+                            g = g > sg ? g - sg : 0;
+                            b = b > sb ? b - sb : 0;
+                        }
+
+                        if (applyDenoise) {
+                            r = r > fr ? r - fr : 0;
+                            g = g > fg ? g - fg : 0;
+                            b = b > fb ? b - fb : 0;
+
+                            if (r > 210 && g > 160 && b > 210 && inY && x >= 3 && x < w - 3 && (
+                                isHaloMagenta(i - 12) ||
+                                isHaloMagenta(i + 12) ||
+                                isHaloMagenta(i - haloOff) ||
+                                isHaloMagenta(i + haloOff)
+                            )) {
+                                r = 255;
+                                g = 0;
+                                b = 255;
+                            } else {
+                                const rUv = r > g ? r - g : 0;
+                                const bUv = b > g ? b - g : 0;
+                                const mn = rUv < bUv ? rUv : bUv;
+                                const mx = rUv > bUv ? rUv : bUv;
+                                if (mn >= 5 && mn * 5 >= mx) {
+                                    r = rUv;
+                                    g = 0;
+                                    b = bUv;
+                                } else {
+                                    r = 0;
+                                    g = 0;
+                                    b = 0;
+                                }
+                            }
+                        }
+
+                        if (gain > 1) {
+                            r = r * gain;
+                            g = g * gain;
+                            b = b * gain;
+                            if (r > 255) r = 255;
+                            if (g > 255) g = 255;
+                            if (b > 255) b = 255;
+                        }
+
+                        dst[i] = r;
+                        dst[i + 1] = g;
+                        dst[i + 2] = b;
+                        dst[i + 3] = 255;
+                    }
                 }
-                this.currentBlobUrl = URL.createObjectURL(blob);
-                this.imgUrl = this.currentBlobUrl;
-                const now = new Date();
-                this.lastUpdated = now.toLocaleTimeString();
-            } catch (err) {
-                this.errorMsg = 'Connection error: ' + (err.message || 'Could not reach server');
-            } finally {
-                this.loading = false;
-            }
-        },
+                ctx.putImageData(outImg, 0, 0);
+            },
 
-        toggleAuto() {
-            this.autoRefresh = !this.autoRefresh;
-            if (this.autoRefresh) {
-                this.startAuto();
-            } else {
+            async captureDark() {
+                if (this.loading || this.darkLoading || isCalibrationBusy()) return;
+                this.darkLoading = true;
+                this.errorMsg = null;
+                try {
+                    /** @param {number} idx */
+                    const fetchOne = async (idx) => {
+                        const res = await fetch('/api/camera/snapshot?dark=1&i=' + idx + '&t=' + Date.now());
+                        if (!res.ok) {
+                            const txt = await res.text();
+                            throw new Error(txt || ('Dark capture error (HTTP ' + res.status + ')'));
+                        }
+                        const blob = await res.blob();
+                        return decodeBlobPixels(blob);
+                    };
+                    const d1 = await fetchOne(0);
+                    const d2 = await fetchOne(1);
+                    let combined = d2.pixels;
+                    if (d1.w === d2.w && d1.h === d2.h && d1.pixels.length === d2.pixels.length) {
+                        const len = d2.pixels.length;
+                        combined = new Uint8ClampedArray(len);
+                        for (let i = 0; i < len; i += 4) {
+                            combined[i] = d1.pixels[i] > d2.pixels[i] ? d1.pixels[i] : d2.pixels[i];
+                            combined[i + 1] = d1.pixels[i + 1] > d2.pixels[i + 1] ? d1.pixels[i + 1] : d2.pixels[i + 1];
+                            combined[i + 2] = d1.pixels[i + 2] > d2.pixels[i + 2] ? d1.pixels[i + 2] : d2.pixels[i + 2];
+                            combined[i + 3] = 255;
+                        }
+                    }
+                    darkPixels = combined;
+                    darkLut = buildDarkLut();
+                    this.darkW = d2.w;
+                    this.darkH = d2.h;
+                    this.hasDark = true;
+                    this.subtractDark = true;
+                    if (this.hasImage) {
+                        // @ts-ignore
+                        this.$nextTick(() => this.renderProcessed());
+                    }
+                } catch (err) {
+                    const message = err instanceof Error ? err.message : String(err);
+                    this.errorMsg = 'Dark frame error: ' + (message || 'Could not reach server');
+                } finally {
+                    this.darkLoading = false;
+                }
+            },
+
+            async refresh() {
+                if (this.loading || isCalibrationBusy()) return;
+                this.loading = true;
+                this.errorMsg = null;
+                try {
+                    const res = await fetch('/api/camera/snapshot?t=' + Date.now());
+                    if (!res.ok) {
+                        if (res.status === 409) {
+                            this.errorMsg = null;
+                            return;
+                        }
+                        this.stopAuto();
+                        const txt = await res.text();
+                        const msg = txt || ('Camera error (HTTP ' + res.status + ')');
+                        this.errorMsg = msg;
+                        if (res.status >= 500) {
+                            // @ts-ignore
+                            Alpine.store('machine').update({
+                                error_message: 'Camera/Hardware error: ' + msg
+                            });
+                        }
+                        return;
+                    }
+                    const blob = await res.blob();
+                    const decoded = await decodeBlobPixels(blob);
+                    this.imgNaturalW = decoded.w;
+                    this.imgNaturalH = decoded.h;
+                    rawPixels = decoded.pixels;
+                    this.hasImage = true;
+                    this.updateBaseSize();
+                    const now = new Date();
+                    this.lastUpdated = now.toLocaleTimeString();
+                    // @ts-ignore
+                    this.$nextTick(() => this.renderProcessed());
+                } catch (err) {
+                    this.stopAuto();
+                    const message = err instanceof Error ? err.message : String(err);
+                    this.errorMsg = 'Connection error: ' + (message || 'Could not reach server');
+                    // @ts-ignore
+                    Alpine.store('machine').update({
+                        error_message: 'Connection error: ' + (message || 'Could not reach controller')
+                    });
+                } finally {
+                    this.loading = false;
+                }
+            },
+
+            async rebootController() {
+                if (!confirm('Reboot the Hexastorm controller?')) return;
                 this.stopAuto();
-            }
-        },
+                this.errorMsg = 'Rebooting controller... reloading in 10s';
+                try {
+                    const res = await fetch('/reset', { method: 'POST' });
+                    if (!res.ok) {
+                        this.errorMsg = 'Reboot request failed (HTTP ' + res.status + ')';
+                        return;
+                    }
+                    setTimeout(() => window.location.reload(), 10000);
+                } catch (err) {
+                    const message = err instanceof Error ? err.message : String(err);
+                    this.errorMsg = 'Reboot failed: ' + (message || 'Could not reach controller');
+                }
+            },
 
-        startAuto() {
-            this.stopAuto();
-            this.autoRefresh = true;
-            this.refresh();
-            const sec = Math.max(1, Number(this.refreshInterval || 5));
-            this.intervalId = setInterval(() => this.refresh(), sec * 1000);
-        },
+            toggleAuto() {
+                this.autoRefresh = !this.autoRefresh;
+                if (this.autoRefresh) {
+                    this.startAuto();
+                } else {
+                    this.stopAuto();
+                }
+            },
 
-        restartAuto() {
-            if (this.autoRefresh) {
-                this.startAuto();
-            }
-        },
+            startAuto() {
+                this.stopAuto();
+                this.autoRefresh = true;
+                const seq = autoSeq;
+                const loop = async () => {
+                    const t0 = performance.now();
+                    await this.refresh();
+                    if (!this.autoRefresh || seq !== autoSeq) return;
+                    const intervalMs = Math.max(200, Number(this.refreshInterval || 5) * 1000);
+                    const waitMs = Math.max(50, intervalMs - (performance.now() - t0));
+                    autoTimer = window.setTimeout(loop, waitMs);
+                };
+                loop();
+            },
 
-        stopAuto() {
-            this.autoRefresh = false;
-            if (this.intervalId) {
-                clearInterval(this.intervalId);
-                this.intervalId = null;
-            }
-        },
+            restartAuto() {
+                if (this.autoRefresh) {
+                    this.startAuto();
+                }
+            },
 
-        destroy() {
-            this.stopAuto();
-            if (this.currentBlobUrl) {
-                URL.revokeObjectURL(this.currentBlobUrl);
-                this.currentBlobUrl = '';
+            stopAuto() {
+                this.autoRefresh = false;
+                autoSeq++;
+                if (autoTimer !== null) {
+                    clearTimeout(autoTimer);
+                    autoTimer = null;
+                }
+            },
+
+            destroy() {
+                this.stopAuto();
+                rawPixels = null;
+                darkPixels = null;
+                darkLut = null;
+                outImg = null;
             }
+        };
+    });
+
+    // 9. DEVELOPER TOOLS MODAL (LOGS, CONSOLE, FILES)
+    Alpine.data("logViewer", () => {
+        /** @type {number | null} */
+        let pollTimer = null;
+        /** @type {number | null} */
+        let syncClockTimer = null;
+        /** @type {AbortController | null} */
+        let pollAbort = null;
+        let consecutiveFails = 0;
+        let lastSeq = 0;
+        let modalOpen = false;
+        let nextCmdId = 1;
+        let filesInitialized = false;
+        let initialBackfillDone = false;
+        let lastSseAt = 0;
+        /** @type {((ev: Event) => void) | null} */
+        let onSseLogs = null;
+        /** @type {((ev: Event) => void) | null} */
+        let onSseHeartbeat = null;
+
+        /** @param {string} text */
+        async function copyTextToClipboard(text) {
+            if (navigator.clipboard && window.isSecureContext) {
+                await navigator.clipboard.writeText(text);
+                return;
+            }
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            ta.style.position = 'fixed';
+            ta.style.left = '-9999px';
+            document.body.appendChild(ta);
+            ta.focus();
+            ta.select();
+            document.execCommand('copy');
+            document.body.removeChild(ta);
         }
-    }));
+
+        return {
+            activeTab: 'logs',
+
+            // --- Logs state ---
+            lines: /** @type {Array<{seq: number, text: string}>} */ ([]),
+            autoPoll: true,
+            autoScroll: true,
+            loading: false,
+            manualLoading: false,
+            lastSyncAt: /** @type {number | null} */ (null),
+            syncAgeSec: /** @type {number | null} */ (null),
+            lastSyncTime: '',
+            copied: false,
+            errorMsg: /** @type {string | null} */ (null),
+
+            // --- Console state ---
+            cmdInput: '',
+            cmdRunning: false,
+            cmdHistory: /** @type {Array<string>} */ ([]),
+            cmdHistIdx: -1,
+            consoleEntries: /** @type {Array<{id: number, code: string, output: string, result: string | null, error: string | null}>} */ ([]),
+            consoleCopied: false,
+
+            // --- Files state ---
+            filePath: '/',
+            fileEntries: /** @type {Array<{name: string, path: string, is_dir: boolean, size: number}>} */ ([]),
+            filesLoading: false,
+            filesError: /** @type {string | null} */ (null),
+            selectedFile: /** @type {{name: string, path: string, is_dir: boolean, size: number} | null} */ (null),
+            fileContent: '',
+            fileMeta: /** @type {{size: number, truncated: boolean, binary: boolean} | null} */ (null),
+            fileCopied: false,
+
+            init() {
+                onSseLogs = (ev) => {
+                    lastSseAt = Date.now();
+                    this.markSynced(lastSseAt);
+                    const detail = ev instanceof CustomEvent ? ev.detail : null;
+                    if (detail) {
+                        this.mergeLogs(detail.lines, detail.seq);
+                    }
+                };
+                onSseHeartbeat = () => {
+                    lastSseAt = Date.now();
+                    this.markSynced(lastSseAt);
+                };
+                window.addEventListener('hexastorm:logs', onSseLogs);
+                window.addEventListener('hexastorm:heartbeat', onSseHeartbeat);
+
+                const modalEl = document.getElementById('logModal');
+                if (!modalEl) return;
+                modalEl.addEventListener('shown.bs.modal', () => {
+                    modalOpen = true;
+                    this.startSyncClock();
+                    if (this.activeTab === 'logs') {
+                        this.fetchLogs(false, !initialBackfillDone);
+                        if (this.autoPoll) {
+                            this.startPoll();
+                        }
+                    } else if (this.activeTab === 'files' && !filesInitialized) {
+                        this.loadFiles(this.filePath);
+                    }
+                });
+                modalEl.addEventListener('hidden.bs.modal', () => {
+                    modalOpen = false;
+                    this.stopPoll();
+                    this.stopSyncClock();
+                    if (pollAbort) {
+                        pollAbort.abort();
+                        pollAbort = null;
+                    }
+                });
+            },
+
+            /** @param {string} tab */
+            setTab(tab) {
+                this.activeTab = tab;
+                if (tab === 'logs') {
+                    if (modalOpen) {
+                        this.fetchLogs(false, !initialBackfillDone);
+                        if (this.autoPoll) {
+                            this.startPoll();
+                        }
+                    }
+                    return;
+                }
+                this.stopPoll();
+                if (tab === 'files' && !filesInitialized) {
+                    this.loadFiles(this.filePath);
+                } else if (tab === 'console') {
+                    // @ts-ignore
+                    this.$nextTick(() => {
+                        // @ts-ignore
+                        const inp = this.$refs.consoleInput;
+                        if (inp) inp.focus();
+                    });
+                }
+            },
+
+            /** @param {string} text */
+            lineClass(text) {
+                if (text.includes(' - ERROR - ') || text.includes(' - CRITICAL - ')) {
+                    return 'text-danger';
+                }
+                if (text.includes(' - WARNING - ')) {
+                    return 'text-warning';
+                }
+                if (text.includes(' - DEBUG - ')) {
+                    return 'text-secondary';
+                }
+                return 'text-light';
+            },
+
+            /** @param {string} text */
+            formatLogParts(text) {
+                const match = /^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\s+-\s+([^\s]+)\s+-\s+(DEBUG|INFO|WARNING|ERROR|CRITICAL)\s+-\s+(.*)$/.exec(text);
+                if (!match) {
+                    return {
+                        parsed: false,
+                        raw: text,
+                        msgClass: this.lineClass(text)
+                    };
+                }
+                const level = match[3];
+                let levelClass = 'text-success fw-semibold';
+                let msgClass = 'text-light';
+                if (level === 'ERROR' || level === 'CRITICAL') {
+                    levelClass = 'text-danger fw-bold';
+                    msgClass = 'text-danger';
+                } else if (level === 'WARNING') {
+                    levelClass = 'text-warning fw-semibold';
+                    msgClass = 'text-warning';
+                } else if (level === 'DEBUG') {
+                    levelClass = 'text-secondary';
+                    msgClass = 'text-secondary';
+                }
+                return {
+                    parsed: true,
+                    ts: match[1],
+                    mod: match[2],
+                    level,
+                    msg: match[4],
+                    levelClass,
+                    msgClass
+                };
+            },
+
+            scrollToBottom() {
+                if (!this.autoScroll) return;
+                // @ts-ignore
+                this.$nextTick(() => {
+                    // @ts-ignore
+                    const box = this.$refs.logBox;
+                    if (box) {
+                        box.scrollTop = box.scrollHeight;
+                    }
+                });
+            },
+
+            scrollConsoleToBottom() {
+                // @ts-ignore
+                this.$nextTick(() => {
+                    // @ts-ignore
+                    const box = this.$refs.consoleBox;
+                    if (box) {
+                        box.scrollTop = box.scrollHeight;
+                    }
+                });
+            },
+
+            updateSyncAge() {
+                this.syncAgeSec = this.lastSyncAt
+                    ? Math.max(0, Math.floor((Date.now() - this.lastSyncAt) / 1000))
+                    : null;
+            },
+
+            startSyncClock() {
+                this.stopSyncClock();
+                this.updateSyncAge();
+                syncClockTimer = window.setInterval(() => {
+                    this.updateSyncAge();
+                }, 1000);
+            },
+
+            stopSyncClock() {
+                if (syncClockTimer !== null) {
+                    clearInterval(syncClockTimer);
+                    syncClockTimer = null;
+                }
+            },
+
+            /** @param {number} nowMs */
+            markSynced(nowMs) {
+                consecutiveFails = 0;
+                this.errorMsg = null;
+                this.lastSyncAt = nowMs;
+                this.syncAgeSec = 0;
+                this.lastSyncTime = new Date(nowMs).toLocaleTimeString([], { hour12: false });
+            },
+
+            /**
+             * @param {Array<{seq: number, text: string}> | unknown} incoming
+             * @param {number | unknown=} serverSeq
+             */
+            mergeLogs(incoming, serverSeq) {
+                const arr = Array.isArray(incoming) ? incoming : [];
+                const bySeq = new Map();
+                for (const item of this.lines) {
+                    if (item && typeof item.seq === 'number') {
+                        bySeq.set(item.seq, item);
+                    }
+                }
+                let added = 0;
+                for (const item of arr) {
+                    if (item && typeof item.seq === 'number') {
+                        if (!bySeq.has(item.seq)) added++;
+                        bySeq.set(item.seq, item);
+                    }
+                }
+                if (added > 0) {
+                    const sorted = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+                    this.lines = sorted.length > 500 ? sorted.slice(-500) : sorted;
+                    lastSeq = this.lines[this.lines.length - 1].seq;
+                    this.scrollToBottom();
+                }
+                if (typeof serverSeq === 'number' && serverSeq > lastSeq) {
+                    lastSeq = serverSeq;
+                }
+            },
+
+            /**
+             * @param {boolean=} manual
+             * @param {boolean=} forceFull
+             */
+            async fetchLogs(manual = false, forceFull = false) {
+                if (manual && pollAbort) {
+                    pollAbort.abort();
+                    pollAbort = null;
+                } else if (!manual && this.loading) {
+                    return;
+                }
+
+                this.loading = true;
+                if (manual) {
+                    this.manualLoading = true;
+                    this.errorMsg = null;
+                }
+
+                const controller = new AbortController();
+                pollAbort = controller;
+                const timeoutId = window.setTimeout(() => controller.abort(), 6000);
+                const since = forceFull ? 0 : lastSeq;
+
+                try {
+                    const res = await fetch('/api/logs?since=' + since, { signal: controller.signal });
+                    if (!res.ok) {
+                        consecutiveFails++;
+                        this.errorMsg = 'Failed to fetch logs (HTTP ' + res.status + ')';
+                        return;
+                    }
+                    const data = await res.json();
+                    initialBackfillDone = true;
+                    this.markSynced(Date.now());
+                    this.mergeLogs(data.lines, data.seq);
+                } catch (err) {
+                    if (err && typeof err === 'object' && 'name' in err && err.name === 'AbortError') {
+                        if (manual && pollAbort === controller) {
+                            this.errorMsg = 'Log request timed out (controller busy)';
+                        } else if (!manual) {
+                            consecutiveFails++;
+                            if (consecutiveFails >= 3) {
+                                this.errorMsg = 'Controller busy — waiting for response...';
+                            }
+                        }
+                    } else {
+                        consecutiveFails++;
+                        const message = err instanceof Error ? err.message : String(err);
+                        this.errorMsg = 'Log fetch failed: ' + (message || 'Could not reach controller');
+                    }
+                } finally {
+                    clearTimeout(timeoutId);
+                    if (pollAbort === controller) {
+                        pollAbort = null;
+                        this.loading = false;
+                    }
+                    if (manual) {
+                        this.manualLoading = false;
+                    }
+                }
+            },
+
+            async copyLogs() {
+                const text = this.lines.map((entry) => entry.text).join('\n');
+                if (!text) return;
+                try {
+                    await copyTextToClipboard(text);
+                    this.copied = true;
+                    setTimeout(() => { this.copied = false; }, 2000);
+                } catch (err) {
+                    const message = err instanceof Error ? err.message : String(err);
+                    this.errorMsg = 'Copy failed: ' + (message || 'Clipboard unavailable');
+                }
+            },
+
+            async clearLogs() {
+                this.errorMsg = null;
+                try {
+                    const res = await fetch('/api/logs/clear', { method: 'POST' });
+                    if (res.ok) {
+                        const data = await res.json();
+                        this.lines = [];
+                        if (typeof data.seq === 'number') {
+                            lastSeq = data.seq;
+                        }
+                    }
+                } catch (err) {
+                    const message = err instanceof Error ? err.message : String(err);
+                    this.errorMsg = 'Clear failed: ' + (message || 'Could not reach controller');
+                }
+            },
+
+            togglePoll() {
+                this.autoPoll = !this.autoPoll;
+                if (this.autoPoll && this.activeTab === 'logs' && modalOpen) {
+                    this.fetchLogs();
+                    this.startPoll();
+                } else {
+                    this.stopPoll();
+                }
+            },
+
+            startPoll() {
+                this.stopPoll();
+                pollTimer = window.setInterval(() => {
+                    if (modalOpen && this.activeTab === 'logs' && (!initialBackfillDone || (Date.now() - lastSseAt) >= 4500)) {
+                        this.fetchLogs();
+                    }
+                }, 5000);
+            },
+
+            stopPoll() {
+                if (pollTimer !== null) {
+                    clearInterval(pollTimer);
+                    pollTimer = null;
+                }
+            },
+
+            // --- Console methods ---
+            /** @param {string=} overrideCode */
+            async runCommand(overrideCode) {
+                if (this.cmdRunning) return;
+                const raw = typeof overrideCode === 'string' ? overrideCode : this.cmdInput;
+                const code = raw.trim();
+                if (!code) return;
+
+                if (typeof overrideCode !== 'string') {
+                    this.cmdInput = '';
+                }
+                if (this.cmdHistory.length === 0 || this.cmdHistory[this.cmdHistory.length - 1] !== code) {
+                    this.cmdHistory.push(code);
+                    if (this.cmdHistory.length > 50) {
+                        this.cmdHistory = this.cmdHistory.slice(-50);
+                    }
+                }
+                this.cmdHistIdx = this.cmdHistory.length;
+
+                this.cmdRunning = true;
+                try {
+                    const res = await fetch('/api/debug/exec', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ code })
+                    });
+                    const data = await res.json().catch(() => ({}));
+                    if (!res.ok) {
+                        this.consoleEntries.push({
+                            id: nextCmdId++,
+                            code,
+                            output: '',
+                            result: null,
+                            error: data.error || ('HTTP ' + res.status)
+                        });
+                    } else {
+                        this.consoleEntries.push({
+                            id: nextCmdId++,
+                            code,
+                            output: data.output || '',
+                            result: data.result !== undefined ? data.result : null,
+                            error: data.error || null
+                        });
+                    }
+                } catch (err) {
+                    const message = err instanceof Error ? err.message : String(err);
+                    this.consoleEntries.push({
+                        id: nextCmdId++,
+                        code,
+                        output: '',
+                        result: null,
+                        error: 'Request failed: ' + (message || 'Could not reach controller')
+                    });
+                } finally {
+                    this.cmdRunning = false;
+                    if (this.consoleEntries.length > 100) {
+                        this.consoleEntries = this.consoleEntries.slice(-100);
+                    }
+                    this.scrollConsoleToBottom();
+                }
+            },
+
+            /**
+             * @param {number} dir
+             * @param {KeyboardEvent} ev
+             */
+            historyNav(dir, ev) {
+                if (this.cmdInput.includes('\n')) return;
+                if (this.cmdHistory.length === 0) return;
+                ev.preventDefault();
+                if (this.cmdHistIdx < 0 || this.cmdHistIdx > this.cmdHistory.length) {
+                    this.cmdHistIdx = this.cmdHistory.length;
+                }
+                const next = this.cmdHistIdx + dir;
+                if (next < 0) return;
+                if (next >= this.cmdHistory.length) {
+                    this.cmdHistIdx = this.cmdHistory.length;
+                    this.cmdInput = '';
+                    return;
+                }
+                this.cmdHistIdx = next;
+                this.cmdInput = this.cmdHistory[next];
+            },
+
+            async copyConsole() {
+                if (this.consoleEntries.length === 0) return;
+                const blocks = this.consoleEntries.map((item) => {
+                    const parts = ['>>> ' + item.code];
+                    if (item.output) parts.push(item.output.replace(/\n$/, ''));
+                    if (item.result !== null && item.result !== undefined) parts.push(item.result);
+                    if (item.error) parts.push(item.error);
+                    return parts.join('\n');
+                });
+                try {
+                    await copyTextToClipboard(blocks.join('\n\n'));
+                    this.consoleCopied = true;
+                    setTimeout(() => { this.consoleCopied = false; }, 2000);
+                } catch (_err) {
+                    // ignore clipboard failure
+                }
+            },
+
+            clearConsole() {
+                this.consoleEntries = [];
+            },
+
+            // --- File browser methods ---
+            /** @param {string=} path */
+            async loadFiles(path) {
+                const target = path || '/';
+                this.filesLoading = true;
+                this.filesError = null;
+                try {
+                    const res = await fetch('/api/debug/files?path=' + encodeURIComponent(target));
+                    const data = await res.json().catch(() => ({}));
+                    if (!res.ok) {
+                        this.filesError = data.error || ('Failed to list files (HTTP ' + res.status + ')');
+                        return;
+                    }
+                    filesInitialized = true;
+                    this.filePath = data.path || target;
+                    this.fileEntries = Array.isArray(data.entries) ? data.entries : [];
+                } catch (err) {
+                    const message = err instanceof Error ? err.message : String(err);
+                    this.filesError = 'Directory load failed: ' + (message || 'Could not reach controller');
+                } finally {
+                    this.filesLoading = false;
+                }
+            },
+
+            openParentDir() {
+                if (this.filePath === '/' || !this.filePath) return;
+                const parts = this.filePath.split('/').filter(Boolean);
+                parts.pop();
+                this.loadFiles('/' + parts.join('/'));
+            },
+
+            /** @param {{name: string, path: string, is_dir: boolean, size: number}} entry */
+            async openFile(entry) {
+                this.selectedFile = entry;
+                this.fileContent = '';
+                this.fileMeta = null;
+                this.filesError = null;
+                this.fileCopied = false;
+                try {
+                    const res = await fetch('/api/debug/file?path=' + encodeURIComponent(entry.path));
+                    const data = await res.json().catch(() => ({}));
+                    if (!res.ok) {
+                        this.filesError = data.error || ('Failed to read file (HTTP ' + res.status + ')');
+                        return;
+                    }
+                    this.fileMeta = {
+                        size: typeof data.size === 'number' ? data.size : entry.size,
+                        truncated: Boolean(data.truncated),
+                        binary: Boolean(data.binary)
+                    };
+                    this.fileContent = data.content || '';
+                } catch (err) {
+                    const message = err instanceof Error ? err.message : String(err);
+                    this.filesError = 'File read failed: ' + (message || 'Could not reach controller');
+                }
+            },
+
+            async copyFileContent() {
+                if (!this.fileContent) return;
+                try {
+                    await copyTextToClipboard(this.fileContent);
+                    this.fileCopied = true;
+                    setTimeout(() => { this.fileCopied = false; }, 2000);
+                } catch (err) {
+                    const message = err instanceof Error ? err.message : String(err);
+                    this.filesError = 'Copy failed: ' + (message || 'Clipboard unavailable');
+                }
+            },
+
+            destroy() {
+                this.stopPoll();
+                this.stopSyncClock();
+                if (pollAbort) {
+                    pollAbort.abort();
+                    pollAbort = null;
+                }
+                if (onSseLogs) {
+                    window.removeEventListener('hexastorm:logs', onSseLogs);
+                    onSseLogs = null;
+                }
+                if (onSseHeartbeat) {
+                    window.removeEventListener('hexastorm:heartbeat', onSseHeartbeat);
+                    onSseHeartbeat = null;
+                }
+            }
+        };
+    });
 });
 
 // --- SERVER SENT EVENTS (SSE) ---
 
 /** @type {EventSource | null} */
 let stateSocket = null;
+let sseFailures = 0;
 
 function initializeSocket() {
     if (stateSocket && stateSocket.readyState !== EventSource.CLOSED) return;
 
     stateSocket = new EventSource('/state');
 
+    stateSocket.onopen = () => {
+        sseFailures = 0;
+    };
+
     stateSocket.onmessage = (event) => {
+        sseFailures = 0;
+        window.dispatchEvent(new CustomEvent('hexastorm:heartbeat'));
         if (event.type === 'ping' || event.data === 'ping') return;
 
         const data = JSON.parse(event.data);
@@ -1088,8 +2146,26 @@ function initializeSocket() {
         Alpine.store('machine').update(data);
     };
 
+    stateSocket.addEventListener('logs', (event) => {
+        sseFailures = 0;
+        try {
+            const detail = JSON.parse(event.data);
+            window.dispatchEvent(new CustomEvent('hexastorm:logs', { detail }));
+            window.dispatchEvent(new CustomEvent('hexastorm:heartbeat'));
+        } catch (_err) {
+            // ignore malformed SSE log payload
+        }
+    });
+
     stateSocket.onerror = (_err) => {
-        console.log("SSE connection lost, retrying in 2s...");
+        sseFailures++;
+        console.log(`SSE connection lost (${sseFailures}), retrying in 2s...`);
+        if (sseFailures === 3) {
+            // @ts-ignore
+            Alpine.store('machine').update({
+                error_message: 'Connection to Hexastorm controller lost (system may have crashed or rebooted). Check power/USB or try Reboot.'
+            });
+        }
         if (stateSocket) stateSocket.close();
         setTimeout(initializeSocket, 2000);
     };
