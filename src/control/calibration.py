@@ -33,6 +33,7 @@ from hexastorm.calibration.core import (
     get_dots_ulab,
     make_dot_centers_mm,
     make_tick_dot_events,
+    resolve_camera_frame_from_vectors,
     rotate_dots_ulab,
     slice_dot_grid_events,
     subtract_dark_frame_u8,
@@ -44,6 +45,8 @@ from . import constants
 from .constants import (
     CALIBRATION_TOLERANCE_UM,
     CONFIG,
+    MAX_CALIBRATION_EXPOSURE_MS,
+    MIN_CALIBRATION_EXPOSURE_MS,
     SVGA_PIXEL_SIZE_UM,
     update_config,
 )
@@ -291,7 +294,11 @@ def _calc_exposure_reps(laserhead, measured_capture_ms: "float | None" = None) -
     """Calculate safe FPGA scanline repeat count covering sensor exposure & readout."""
     rpm = float(laserhead.cfg.laser_timing["rpm"])
     rev_time_ms = 60000.0 / max(600.0, rpm)
-    exposure_ms = float(CONFIG["calibration"]["camera_exposure_ms"])
+    raw_exposure_ms = float(CONFIG["calibration"]["camera_exposure_ms"])
+    exposure_ms = min(
+        float(MAX_CALIBRATION_EXPOSURE_MS),
+        max(float(MIN_CALIBRATION_EXPOSURE_MS), raw_exposure_ms),
+    )
     target_ms = max(exposure_ms * 2.0, float(measured_capture_ms or 0.0)) + 120.0
     return max(12, min(80, math.ceil(target_ms / rev_time_ms)))
 
@@ -408,6 +415,25 @@ async def _yield_web(ms: int = 20) -> None:
         await asyncio.sleep(0)
 
 
+def _get_saved_camera_frame() -> dict:
+    """Return normalized saved camera_frame dictionary from CONFIG."""
+    raw = CONFIG.get("calibration", {}).get("camera_frame") or {}
+    orth_raw = raw.get("orth_sign", 1)
+    orth_sign = -1 if int(orth_raw) < 0 else 1
+    return {
+        "rotation_deg": float(raw.get("rotation_deg", 0.0) or 0.0),
+        "orth_sign": orth_sign,
+        "measured_scale_um_px": raw.get("measured_scale_um_px", None),
+        "orthogonality_deg": raw.get("orthogonality_deg", None),
+        "calibrated": bool(raw.get("calibrated", False)),
+    }
+
+
+def _get_saved_orth_sign() -> int:
+    """Return persisted camera orthogonal handedness (+1 or -1)."""
+    return int(_get_saved_camera_frame()["orth_sign"])
+
+
 async def project_and_capture_facet(
     laserhead,
     camera,
@@ -416,6 +442,7 @@ async def project_and_capture_facet(
     facet: int = 0,
     measured_capture_ms: "float | None" = None,
     timing_out: "dict[str, float | int] | None" = None,
+    v_stage_mm: float = 0.0,
 ):
     """Project 24 MHz events (or 1D binary list) on one facet and capture a frame."""
     _check_cancelled()
@@ -431,7 +458,7 @@ async def project_and_capture_facet(
             mock_laser_events=events,
             mock_laser_pattern=None,
             mock_active_facet=facet,
-            mock_v_stage_mm=0.0,
+            mock_v_stage_mm=float(v_stage_mm),
         )
 
         if constants.ESP32:
@@ -481,26 +508,25 @@ async def _disable_preview_if_active(laserhead) -> None:
         await asyncio.sleep(0)
 
 
-async def run_scan_visibility(
+async def _probe_visibility_in_session(
     laserhead,
     camera,
+    curve: PrismCurveLite,
+    scan_len: int,
+    dark_frame,
+    avg_capture_ms: float,
     facet: int = 0,
     step: int = 20,
     fast: bool = True,
+    progress_base: int = 0,
+    progress_span: int = 100,
     progress_callback=None,
-):
-    """Scan scanline coordinates to locate sensor FOV bounds (coarse+binary when fast=True)."""
-    _params, curve, scan_len = _get_optical_context(laserhead)
+) -> "tuple[list[int] | None, int, int, float]":
+    """Probe scanline FOV visibility inside an active analysis_mode + sync session."""
     step = max(1, step)
     use_fast = fast and step >= 10 and scan_len > step * 4
-
-    owned_status = _begin_calibration_scope(
-        "scan_visibility", f"Scanning visibility (facet F{facet + 1})..."
-    )
-    t_total_start = _ticks_ms()
     captures = 0
     capture_ms_sum = 0
-    avg_capture_ms = 0.0
     probed: "dict[int, bool]" = {}
     coarse_pixels: "list[int]" = []
     linear_pixels: "list[int]" = []
@@ -522,6 +548,154 @@ async def run_scan_visibility(
         f"fast={use_fast}, facet={facet}, est_captures={est_total}"
     )
 
+    async def _probe_px(px: int, phase_label: str) -> bool:
+        nonlocal captures, capture_ms_sum, avg_capture_ms
+        if px in probed:
+            return probed[px]
+        _check_cancelled()
+        px_lo = max(0, px - VISIBILITY_PROBE_HALF_WIDTH_PX)
+        px_hi = min(scan_len - 1, px + VISIBILITY_PROBE_HALF_WIDTH_PX)
+        t_start = (px_lo * curve.total_ticks) // max(1, scan_len)
+        t_end = min(
+            curve.total_ticks,
+            ((px_hi + 1) * curve.total_ticks) // max(1, scan_len),
+        )
+        events = [(t_start, 255)]
+        if t_end < curve.total_ticks:
+            events.append((max(t_start + 1, t_end), 0))
+
+        t_info: "dict[str, float | int]" = {}
+        frame = await project_and_capture_facet(
+            laserhead,
+            camera,
+            events=events,
+            facet=facet,
+            measured_capture_ms=avg_capture_ms,
+            timing_out=t_info,
+        )
+        dots, metrics = get_dots_ulab(
+            frame,
+            dark_frame=dark_frame,
+            min_diameter_um=VISIBILITY_MIN_DIAMETER_UM,
+        )
+        peak = int(metrics["peak_intensity"])
+        is_vis = peak >= VISIBILITY_MIN_PEAK and (
+            dots.shape[0] > 0 or peak >= 80
+        )
+        probed[px] = is_vis
+
+        cap_ms = int(t_info.get("capture_ms", 0))
+        captures += 1
+        capture_ms_sum += cap_ms
+        avg_capture_ms = capture_ms_sum / captures
+        logger.info(
+            f"Scan Visibility px={px}: vis={is_vis}, dots={dots.shape[0]}, "
+            f"peak={peak}, size_um={metrics['mean_spot_size_um']:.1f}, cap_ms={cap_ms}"
+        )
+        del frame
+        gc.collect()
+
+        frac = min(0.99, captures / max(1, est_total))
+        pct = min(
+            99,
+            max(progress_base + 1, progress_base + int(frac * progress_span)),
+        )
+        update_calibration_status(
+            phase=phase_label,
+            progress_pct=pct,
+            step_current=captures,
+            step_total=max(captures, est_total),
+            last_capture_ms=cap_ms,
+            avg_capture_ms=round(avg_capture_ms, 1),
+            message=(
+                f"Scan px {px}/{scan_len - 1} "
+                f"({'hit' if is_vis else 'dark'}, {cap_ms} ms/frame)"
+            ),
+        )
+        if progress_callback:
+            await progress_callback(pct, px)
+        return is_vis
+
+    bounds = None
+    if use_fast:
+        for px in coarse_pixels:
+            await _probe_px(px, "coarse_scan")
+
+        vis_run = _longest_contiguous_run(coarse_pixels, probed)
+        refine_tol = max(4, step // 2)
+        if vis_run:
+            first_vis = vis_run[0]
+            last_vis = vis_run[-1]
+            refined_left = first_vis
+            refined_right = last_vis
+
+            dark_left = [
+                px
+                for px in coarse_pixels
+                if px < first_vis and not probed.get(px)
+            ]
+            if dark_left:
+                lo = max(dark_left)
+                hi = first_vis
+                while (hi - lo) > refine_tol:
+                    mid = (lo + hi) // 2
+                    if mid == lo or mid == hi:
+                        break
+                    if await _probe_px(mid, "refine_left"):
+                        hi = mid
+                    else:
+                        lo = mid
+                refined_left = hi
+
+            dark_right = [
+                px
+                for px in coarse_pixels
+                if px > last_vis and not probed.get(px)
+            ]
+            if dark_right:
+                lo = last_vis
+                hi = min(dark_right)
+                while (hi - lo) > refine_tol:
+                    mid = (lo + hi) // 2
+                    if mid == lo or mid == hi:
+                        break
+                    if await _probe_px(mid, "refine_right"):
+                        lo = mid
+                    else:
+                        hi = mid
+                refined_right = lo
+
+            bounds = [refined_left, refined_right]
+    else:
+        for px in linear_pixels:
+            await _probe_px(px, "linear_scan")
+        vis_run = _longest_contiguous_run(linear_pixels, probed)
+        if vis_run:
+            bounds = [vis_run[0], vis_run[-1]]
+
+    return bounds, captures, capture_ms_sum, avg_capture_ms
+
+
+async def run_scan_visibility(
+    laserhead,
+    camera,
+    facet: int = 0,
+    step: int = 20,
+    fast: bool = True,
+    progress_callback=None,
+):
+    """Scan scanline coordinates to locate sensor FOV bounds (coarse+binary when fast=True)."""
+    _params, curve, scan_len = _get_optical_context(laserhead)
+    step = max(1, step)
+    use_fast = fast and step >= 10 and scan_len > step * 4
+
+    owned_status = _begin_calibration_scope(
+        "scan_visibility", f"Scanning visibility (facet F{facet + 1})..."
+    )
+    t_total_start = _ticks_ms()
+    captures = 0
+    avg_capture_ms = 0.0
+
     try:
         await _disable_preview_if_active(laserhead)
         await _start_scanhead_sync(laserhead)
@@ -539,132 +713,22 @@ async def run_scan_visibility(
             logger.info(f"Scan Visibility dark frame captured in {dark_ms} ms")
             await _yield_web()
 
-            async def _probe_px(px: int, phase_label: str) -> bool:
-                nonlocal captures, capture_ms_sum, avg_capture_ms
-                if px in probed:
-                    return probed[px]
-                _check_cancelled()
-                px_lo = max(0, px - VISIBILITY_PROBE_HALF_WIDTH_PX)
-                px_hi = min(scan_len - 1, px + VISIBILITY_PROBE_HALF_WIDTH_PX)
-                t_start = (px_lo * curve.total_ticks) // max(1, scan_len)
-                t_end = min(
-                    curve.total_ticks,
-                    ((px_hi + 1) * curve.total_ticks) // max(1, scan_len),
-                )
-                events = [(t_start, 255)]
-                if t_end < curve.total_ticks:
-                    events.append((max(t_start + 1, t_end), 0))
-
-                t_info: "dict[str, float | int]" = {}
-                frame = await project_and_capture_facet(
-                    laserhead,
-                    camera,
-                    events=events,
-                    facet=facet,
-                    measured_capture_ms=avg_capture_ms,
-                    timing_out=t_info,
-                )
-                dots, metrics = get_dots_ulab(
-                    frame,
+            bounds, captures, _cap_sum, avg_capture_ms = (
+                await _probe_visibility_in_session(
+                    laserhead=laserhead,
+                    camera=camera,
+                    curve=curve,
+                    scan_len=scan_len,
                     dark_frame=dark_frame,
-                    min_diameter_um=VISIBILITY_MIN_DIAMETER_UM,
+                    avg_capture_ms=avg_capture_ms,
+                    facet=facet,
+                    step=step,
+                    fast=fast,
+                    progress_base=0,
+                    progress_span=100,
+                    progress_callback=progress_callback,
                 )
-                peak = int(metrics["peak_intensity"])
-                is_vis = peak >= VISIBILITY_MIN_PEAK and (
-                    dots.shape[0] > 0 or peak >= 80
-                )
-                probed[px] = is_vis
-
-                cap_ms = int(t_info.get("capture_ms", 0))
-                captures += 1
-                capture_ms_sum += cap_ms
-                avg_capture_ms = capture_ms_sum / captures
-                logger.info(
-                    f"Scan Visibility px={px}: vis={is_vis}, dots={dots.shape[0]}, "
-                    f"peak={peak}, size_um={metrics['mean_spot_size_um']:.1f}, cap_ms={cap_ms}"
-                )
-                del frame
-                gc.collect()
-
-                pct = (
-                    99
-                    if captures >= est_total
-                    else max(1, int((captures / max(1, est_total)) * 100))
-                )
-                update_calibration_status(
-                    phase=phase_label,
-                    progress_pct=pct,
-                    step_current=captures,
-                    step_total=max(captures, est_total),
-                    last_capture_ms=cap_ms,
-                    avg_capture_ms=round(avg_capture_ms, 1),
-                    message=(
-                        f"Scan px {px}/{scan_len - 1} "
-                        f"({'hit' if is_vis else 'dark'}, {cap_ms} ms/frame)"
-                    ),
-                )
-                if progress_callback:
-                    await progress_callback(pct, px)
-                return is_vis
-
-            bounds = None
-            if use_fast:
-                for px in coarse_pixels:
-                    await _probe_px(px, "coarse_scan")
-
-                vis_run = _longest_contiguous_run(coarse_pixels, probed)
-                refine_tol = max(4, step // 2)
-                if vis_run:
-                    first_vis = vis_run[0]
-                    last_vis = vis_run[-1]
-                    refined_left = first_vis
-                    refined_right = last_vis
-
-                    # Refine left boundary between last dark probe < first_vis and first_vis
-                    dark_left = [
-                        px
-                        for px in coarse_pixels
-                        if px < first_vis and not probed.get(px)
-                    ]
-                    if dark_left:
-                        lo = max(dark_left)
-                        hi = first_vis
-                        while (hi - lo) > refine_tol:
-                            mid = (lo + hi) // 2
-                            if mid == lo or mid == hi:
-                                break
-                            if await _probe_px(mid, "refine_left"):
-                                hi = mid
-                            else:
-                                lo = mid
-                        refined_left = hi
-
-                    # Refine right boundary between last_vis and first dark probe > last_vis
-                    dark_right = [
-                        px
-                        for px in coarse_pixels
-                        if px > last_vis and not probed.get(px)
-                    ]
-                    if dark_right:
-                        lo = last_vis
-                        hi = min(dark_right)
-                        while (hi - lo) > refine_tol:
-                            mid = (lo + hi) // 2
-                            if mid == lo or mid == hi:
-                                break
-                            if await _probe_px(mid, "refine_right"):
-                                lo = mid
-                            else:
-                                hi = mid
-                        refined_right = lo
-
-                    bounds = [refined_left, refined_right]
-            else:
-                for px in linear_pixels:
-                    await _probe_px(px, "linear_scan")
-                vis_run = _longest_contiguous_run(linear_pixels, probed)
-                if vis_run:
-                    bounds = [vis_run[0], vis_run[-1]]
+            )
 
         if bounds:
             visible_count = bounds[1] - bounds[0] + 1
@@ -782,11 +846,185 @@ async def _measure_scan_dir_anchor(
     return None, cap_ms
 
 
+async def _measure_orth_axis_probe(
+    laserhead,
+    camera,
+    events_1d: "list[tuple[int, int]]",
+    base_dots,
+    directed_angle_deg: float,
+    dark_frame,
+    avg_capture_ms: float,
+    probe_mm: float = 0.20,
+) -> "tuple[dict, int]":
+    """Probe a small stage move along ``orth2lsrline`` to resolve CameraFrame handedness."""
+    fallback = {
+        "rotation_deg": round(float(directed_angle_deg), 4),
+        "orth_sign": _get_saved_orth_sign(),
+        "measured_scale_um_px": None,
+        "orthogonality_deg": None,
+        "calibrated": False,
+    }
+    if (
+        not hasattr(laserhead, "gotopoint")
+        or not hasattr(laserhead, "mpos")
+        or base_dots is None
+        or base_dots.shape[0] < 1
+    ):
+        return fallback, 0
+
+    mtr = getattr(laserhead.cfg, "motor_cfg", None) or {}
+    scan_axis = str(mtr.get("orth2lsrline", "x")).lower()
+    axes_list = ["x", "y", "z"]
+    if scan_axis not in axes_list:
+        return fallback, 0
+    axis_idx = axes_list.index(scan_axis)
+
+    orig_mpos = [float(v) for v in laserhead.mpos]
+    if axis_idx >= len(orig_mpos):
+        return fallback, 0
+
+    ax_cfg = CONFIG.get("motors", {}).get(scan_axis, {})
+    min_limit = ax_cfg.get("min_mm", None)
+    max_limit = ax_cfg.get("max_mm", None)
+    step_mag = abs(float(probe_mm))
+
+    delta = step_mag
+    if max_limit is not None and (orig_mpos[axis_idx] + delta) > float(max_limit):
+        delta = -step_mag
+    if min_limit is not None and (orig_mpos[axis_idx] + delta) < float(min_limit):
+        delta = step_mag if max_limit is None or (orig_mpos[axis_idx] + step_mag) <= float(max_limit) else 0.0
+    if abs(delta) < 1e-6:
+        logger.warning("Skipping camera frame axis probe: stage too close to travel limits.")
+        return fallback, 0
+
+    target_mpos = list(orig_mpos)
+    target_mpos[axis_idx] = orig_mpos[axis_idx] + delta
+    prev_steppers = bool(getattr(laserhead, "enable_steppers", False))
+    cap_ms = 0
+    shifted_dots = None
+    moved = False
+
+    try:
+        laserhead.enable_steppers = True
+        await laserhead.gotopoint(
+            position=target_mpos,
+            absolute=True,
+            workspace=False,
+            check_sensors=False,
+        )
+        moved = True
+        if hasattr(laserhead, "wait_fifo_empty"):
+            await laserhead.wait_fifo_empty()
+
+        t_info: "dict[str, float | int]" = {}
+        frame = await project_and_capture_facet(
+            laserhead,
+            camera,
+            events=events_1d,
+            facet=0,
+            measured_capture_ms=avg_capture_ms,
+            timing_out=t_info,
+            v_stage_mm=delta,
+        )
+        cap_ms = int(t_info.get("capture_ms", 0))
+        shifted_dots, _metrics = get_dots_ulab(
+            frame,
+            dark_frame=dark_frame,
+            pixelsize=SVGA_PIXEL_SIZE_UM,
+            min_diameter_um=CALIBRATION_MIN_DIAMETER_UM,
+        )
+        del frame
+        gc.collect()
+    finally:
+        _set_mock_camera(mock_v_stage_mm=0.0)
+        if moved:
+            try:
+                await laserhead.gotopoint(
+                    position=orig_mpos,
+                    absolute=True,
+                    workspace=False,
+                    check_sensors=False,
+                )
+                if hasattr(laserhead, "wait_fifo_empty"):
+                    await laserhead.wait_fifo_empty()
+            except Exception as exc:  # noqa: BLE001
+                logger.error(f"Failed returning stage to origin after frame probe: {exc}")
+        laserhead.enable_steppers = prev_steppers
+
+    if shifted_dots is None or shifted_dots.shape[0] < 1:
+        logger.warning("Camera frame axis probe detected no shifted dots; keeping fallback.")
+        return fallback, cap_ms
+
+    n_base = base_dots.shape[0]
+    n_shift = shifted_dots.shape[0]
+    if n_base == n_shift:
+        bx_m = sum(float(base_dots[k, 0]) for k in range(n_base)) / n_base
+        by_m = sum(float(base_dots[k, 1]) for k in range(n_base)) / n_base
+        sx_m = sum(float(shifted_dots[k, 0]) for k in range(n_shift)) / n_shift
+        sy_m = sum(float(shifted_dots[k, 1]) for k in range(n_shift)) / n_shift
+        dx_px = sx_m - bx_m
+        dy_px = sy_m - by_m
+    else:
+        probe_px = (abs(delta) * 1000.0) / SVGA_PIXEL_SIZE_UM
+        max_match_px = max(probe_px * 2.5, 120.0)
+        dx_list: "list[float]" = []
+        dy_list: "list[float]" = []
+        for kb in range(n_base):
+            bx = float(base_dots[kb, 0])
+            by = float(base_dots[kb, 1])
+            best_d = max_match_px + 1.0
+            best_dx = 0.0
+            best_dy = 0.0
+            for ks in range(n_shift):
+                ddx = float(shifted_dots[ks, 0]) - bx
+                ddy = float(shifted_dots[ks, 1]) - by
+                dist = math.sqrt(ddx * ddx + ddy * ddy)
+                if dist <= max_match_px and dist < best_d:
+                    best_d = dist
+                    best_dx = ddx
+                    best_dy = ddy
+            if best_d <= max_match_px:
+                dx_list.append(best_dx)
+                dy_list.append(best_dy)
+        if dx_list:
+            dx_px = _median_list(dx_list)
+            dy_px = _median_list(dy_list)
+        else:
+            bx_m = sum(float(base_dots[k, 0]) for k in range(n_base)) / n_base
+            by_m = sum(float(base_dots[k, 1]) for k in range(n_base)) / n_base
+            sx_m = sum(float(shifted_dots[k, 0]) for k in range(n_shift)) / n_shift
+            sy_m = sum(float(shifted_dots[k, 1]) for k in range(n_shift)) / n_shift
+            dx_px = sx_m - bx_m
+            dy_px = sy_m - by_m
+
+    if delta < 0.0:
+        dx_px = -dx_px
+        dy_px = -dy_px
+
+    if math.sqrt(dx_px * dx_px + dy_px * dy_px) < 5.0:
+        logger.warning("Camera frame axis probe shift < 5 px; keeping fallback.")
+        return fallback, cap_ms
+
+    rad = math.radians(float(directed_angle_deg))
+    frame_info = resolve_camera_frame_from_vectors(
+        (math.cos(rad), math.sin(rad)),
+        (dx_px, dy_px),
+        abs(delta),
+    )
+    logger.info(
+        f"CameraFrame calibrated: rot={frame_info['rotation_deg']} deg, "
+        f"orth_sign={frame_info['orth_sign']}, scale={frame_info['measured_scale_um_px']} um/px, "
+        f"ortho={frame_info['orthogonality_deg']} deg"
+    )
+    return frame_info, cap_ms
+
+
 async def run_facet_calibration(
     laserhead,
     camera,
     iterations: int = 2,
     num_dots: int = 6,
+    calibrate_frame: bool = True,
     progress_callback=None,
 ):
     """Run multi-facet 1D dot calibration and persist facet offsets to config."""
@@ -806,6 +1044,8 @@ async def run_facet_calibration(
     owned_status = _begin_calibration_scope(
         "calibrate", "Starting multi-facet 1D calibration..."
     )
+    camera_frame = _get_saved_camera_frame()
+    orth_sign = int(camera_frame["orth_sign"])
 
     try:
         await _disable_preview_if_active(laserhead)
@@ -877,17 +1117,32 @@ async def run_facet_calibration(
 
                 reg_angle = _median_list([compute_angle_ulab(d) for d in raw_dots])
                 directed_angle = _resolve_directed_angle(raw_dots, anchor_xy, reg_angle)
+                if it_idx == 0 and calibrate_frame:
+                    camera_frame, axis_ms = await _measure_orth_axis_probe(
+                        laserhead,
+                        camera,
+                        base_events,
+                        raw_dots[0],
+                        directed_angle,
+                        dark_frame,
+                        avg_capture_ms,
+                    )
+                    orth_sign = int(camera_frame["orth_sign"])
+                    if axis_ms > 0:
+                        capture_ms_sum += axis_ms
                 res = summarize_facet_dots_ulab(
                     raw_dots,
                     spot_metrics,
                     pixelsize=SVGA_PIXEL_SIZE_UM,
                     compute_rotation=False,
                     rotation_angle_deg=directed_angle,
+                    orth_sign=orth_sign,
                 )
                 all_iter_results.append(res)
                 logger.info(
                     f"1D calibration iter {it_idx + 1}/{iterations}: "
-                    f"angle={res['0']['global_angle_deg']} deg, avg_cap={avg_capture_ms:.1f} ms"
+                    f"angle={res['0']['global_angle_deg']} deg, orth_sign={orth_sign}, "
+                    f"avg_cap={avg_capture_ms:.1f} ms"
                 )
                 gc.collect()
 
@@ -931,6 +1186,7 @@ async def run_facet_calibration(
         if "calibration" not in CONFIG:
             CONFIG["calibration"] = {}
         CONFIG["calibration"]["facets"] = facets_cfg
+        CONFIG["calibration"]["camera_frame"] = camera_frame
         CONFIG["calibration"]["apply_correction"] = True
         _set_mock_camera(
             mock_calibrated_facets=facets_cfg,
@@ -953,6 +1209,7 @@ async def run_facet_calibration(
         return {
             "status": "success",
             "iterations": iterations,
+            "camera_frame": camera_frame,
             "facets": facets_cfg,
             "timing": timing,
         }
@@ -979,12 +1236,16 @@ async def run_pattern_error(
     exposures_2d: int = 2,
     verify_before_2d: bool = False,
     slicer: str = "analytical",
+    full: bool = False,
+    calibrate_frame: "bool | None" = None,
     progress_callback=None,
 ):
     """Execute closed-loop 2D Verified Calibration with adaptive capture timing.
 
     Modes:
-    - ``verify_before_2d=False`` (fast default, ~20 captures): measures the
+    - ``full=True``: Fresh end-to-end calibration from scratch (``Scan Visibility`` ->
+      ``Camera Frame (+0.20 mm X-probe)`` -> ``1D Facet Calibration`` -> ``2D Verify``).
+    - ``verify_before_2d=False`` (fast default, ~22 captures): measures the
       uncorrected baseline in a 4-capture 1D pass across all facets and runs the
       full 2D ``VirtualStackerUlab`` pass on the corrected pattern.
     - ``verify_before_2d=True`` (full 2D Before+After comparison): also stacks a
@@ -995,6 +1256,14 @@ async def run_pattern_error(
     if slicer not in ("analytical", "vector_core"):
         raise ValueError(f"Unsupported calibration slicer: {slicer}")
 
+    if full:
+        calibrate_first = True
+        do_frame_calib = True
+    else:
+        do_frame_calib = (
+            calibrate_first if calibrate_frame is None else calibrate_frame
+        )
+
     params, curve, scan_len = _get_optical_context(laserhead)
     num_facets = int(laserhead.cfg.laser_timing["facets"])
     steps_mm = _get_orth_steps_mm(laserhead)
@@ -1004,12 +1273,19 @@ async def run_pattern_error(
     u_min, u_max = _bounds_to_u_range(bounds, scan_len, curve)
 
     owned_status = _begin_calibration_scope(
-        "pattern_error", f"Starting 2D calibration ({slicer}, exp={exposures_2d})..."
+        "pattern_error",
+        (
+            "Starting full calibration (visibility + frame + 2D)..."
+            if full
+            else f"Starting 2D calibration ({slicer}, exp={exposures_2d})..."
+        ),
     )
     t_total_start = _ticks_ms()
     captures = 0
     capture_ms_sum = 0
     avg_capture_ms = 0.0
+    camera_frame = _get_saved_camera_frame()
+    orth_sign = int(camera_frame["orth_sign"])
 
     try:
         await _disable_preview_if_active(laserhead)
@@ -1027,9 +1303,38 @@ async def run_pattern_error(
             avg_capture_ms = float(dark_ms)
             logger.info(
                 f"Pattern Error started: dark={dark_ms} ms, slicer={slicer}, "
-                f"exposures_2d={exposures_2d}, verify_before_2d={verify_before_2d}"
+                f"exposures_2d={exposures_2d}, verify_before_2d={verify_before_2d}, "
+                f"full={full}, do_frame_calib={do_frame_calib}"
             )
             await _yield_web()
+
+            if full:
+                bounds, vis_caps, vis_sum, avg_capture_ms = (
+                    await _probe_visibility_in_session(
+                        laserhead=laserhead,
+                        camera=camera,
+                        curve=curve,
+                        scan_len=scan_len,
+                        dark_frame=dark_frame,
+                        avg_capture_ms=avg_capture_ms,
+                        facet=0,
+                        step=20,
+                        fast=True,
+                        progress_base=0,
+                        progress_span=20,
+                        progress_callback=progress_callback,
+                    )
+                )
+                captures += vis_caps
+                capture_ms_sum += vis_sum
+                if "calibration" not in CONFIG:
+                    CONFIG["calibration"] = {}
+                CONFIG["calibration"]["visible_pixels"] = bounds
+                if not bounds:
+                    raise ValueError(
+                        "No laser signal detected in camera FOV — align the laser on the camera first."
+                    )
+                u_min, u_max = _bounds_to_u_range(bounds, scan_len, curve)
 
             shift = await laserhead.remap(0)
             period_means = _read_period_means(laserhead, shift, num_facets)
@@ -1037,7 +1342,7 @@ async def run_pattern_error(
 
             async def _capture_1d_baseline(
                 phase_name: str, progress_base: int, progress_span: int
-            ) -> dict:
+            ) -> tuple:
                 nonlocal captures, capture_ms_sum, avg_capture_ms
                 centers_1d = make_dot_centers_mm(
                     u_min, u_max, num_dots=num_dots, margin_mm=0.25
@@ -1105,13 +1410,7 @@ async def run_pattern_error(
                     f"(reg={reg_angle:.2f} deg, anchor={anchor_xy})"
                 )
 
-                return summarize_facet_dots_ulab(
-                    raw_dots,
-                    spot_metrics,
-                    pixelsize=SVGA_PIXEL_SIZE_UM,
-                    compute_rotation=False,
-                    rotation_angle_deg=directed_angle,
-                )
+                return raw_dots, spot_metrics, directed_angle, events_1d
 
             def _slice_2d(offsets_mm: "dict[int, tuple[float, float]]") -> dict:
                 if slicer == "vector_core":
@@ -1158,6 +1457,7 @@ async def run_pattern_error(
                     steps_mm=steps_mm,
                     rotation_angle_deg=global_angle,
                     frame_shape=dark_frame.shape if dark_frame is not None else None,
+                    orth_sign=orth_sign,
                 )
                 rows_by_facet = [
                     [item for item in active_rows if item[1] == f]
@@ -1237,14 +1537,45 @@ async def run_pattern_error(
                     pixelsize=SVGA_PIXEL_SIZE_UM,
                     compute_rotation=False,
                     rotation_angle_deg=global_angle,
+                    orth_sign=orth_sign,
                 )
 
             need_1d_calib = calibrate_first or len(facets_cfg) < num_facets
             if not verify_before_2d:
-                # Fast path: single 1D uncorrected pass -> Before baseline (+ calibration),
+                # Fast path: single 1D uncorrected pass -> CameraFrame probe -> Before baseline (+ calibration),
                 # then full 2D VirtualStackerUlab verification on the corrected pattern.
-                res_1d = await _capture_1d_baseline(
-                    "baseline_1d", progress_base=0, progress_span=25
+                b1d_base = 20 if full else 0
+                b1d_span = 15 if full else 25
+                raw_1d, metrics_1d, directed_angle, events_1d = await _capture_1d_baseline(
+                    "baseline_1d", progress_base=b1d_base, progress_span=b1d_span
+                )
+                if do_frame_calib:
+                    update_calibration_status(
+                        phase="camera_frame",
+                        progress_pct=b1d_base + b1d_span,
+                        message="Measuring camera coordinate frame (+0.20 mm X probe)...",
+                    )
+                    camera_frame, axis_ms = await _measure_orth_axis_probe(
+                        laserhead,
+                        camera,
+                        events_1d,
+                        raw_1d[0],
+                        directed_angle,
+                        dark_frame,
+                        avg_capture_ms,
+                    )
+                    orth_sign = int(camera_frame["orth_sign"])
+                    if axis_ms > 0:
+                        captures += 1
+                        capture_ms_sum += axis_ms
+                        avg_capture_ms = capture_ms_sum / captures
+                res_1d = summarize_facet_dots_ulab(
+                    raw_1d,
+                    metrics_1d,
+                    pixelsize=SVGA_PIXEL_SIZE_UM,
+                    compute_rotation=False,
+                    rotation_angle_deg=directed_angle,
+                    orth_sign=orth_sign,
                 )
                 before_res = res_1d
                 if need_1d_calib:
@@ -1285,17 +1616,48 @@ async def run_pattern_error(
                     )
                     for f in range(num_facets)
                 }
+                v2d_base = b1d_base + b1d_span
                 after_res = await _run_2d_pass(
                     corr_offsets,
                     phase_name="verify_2d",
-                    progress_base=25,
-                    progress_span=75,
+                    progress_base=v2d_base,
+                    progress_span=100 - v2d_base,
                 )
             else:
                 # Full dual-2D comparison path
                 if need_1d_calib:
-                    res_1d = await _capture_1d_baseline(
-                        "baseline_1d", progress_base=0, progress_span=15
+                    b1d_base = 20 if full else 0
+                    b1d_span = 15
+                    raw_1d, metrics_1d, directed_angle, events_1d = await _capture_1d_baseline(
+                        "baseline_1d", progress_base=b1d_base, progress_span=b1d_span
+                    )
+                    if do_frame_calib:
+                        update_calibration_status(
+                            phase="camera_frame",
+                            progress_pct=b1d_base + b1d_span,
+                            message="Measuring camera coordinate frame (+0.20 mm X probe)...",
+                        )
+                        camera_frame, axis_ms = await _measure_orth_axis_probe(
+                            laserhead,
+                            camera,
+                            events_1d,
+                            raw_1d[0],
+                            directed_angle,
+                            dark_frame,
+                            avg_capture_ms,
+                        )
+                        orth_sign = int(camera_frame["orth_sign"])
+                        if axis_ms > 0:
+                            captures += 1
+                            capture_ms_sum += axis_ms
+                            avg_capture_ms = capture_ms_sum / captures
+                    res_1d = summarize_facet_dots_ulab(
+                        raw_1d,
+                        metrics_1d,
+                        pixelsize=SVGA_PIXEL_SIZE_UM,
+                        compute_rotation=False,
+                        rotation_angle_deg=directed_angle,
+                        orth_sign=orth_sign,
                     )
                     global_angle = float(res_1d["0"]["global_angle_deg"])
                     facets_cfg = {}
@@ -1315,7 +1677,10 @@ async def run_pattern_error(
                             "rotation_deg": global_angle,
                             "period_ms": round(float(period_means[facet]), 4),
                         }
-                    b_base, b_span, a_base, a_span = 15, 40, 55, 45
+                    if full:
+                        b_base, b_span, a_base, a_span = 35, 30, 65, 35
+                    else:
+                        b_base, b_span, a_base, a_span = 15, 40, 55, 45
                 else:
                     rot_angles = [
                         float(facets_cfg[str(f)].get("rotation_deg", 0.0))
@@ -1417,6 +1782,8 @@ async def run_pattern_error(
             "slicer": slicer,
             "exposures_2d": exposures_2d,
             "verify_before_2d": verify_before_2d,
+            "visible_pixels": bounds,
+            "camera_frame": camera_frame,
             "timing": timing,
             "facets": per_facet_report,
         }
@@ -1424,6 +1791,7 @@ async def run_pattern_error(
         if "calibration" not in CONFIG:
             CONFIG["calibration"] = {}
         CONFIG["calibration"]["facets"] = facets_cfg
+        CONFIG["calibration"]["camera_frame"] = camera_frame
         CONFIG["calibration"]["last_report"] = report
         CONFIG["calibration"]["apply_correction"] = True
         _set_mock_camera(

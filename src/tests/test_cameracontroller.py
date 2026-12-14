@@ -1758,3 +1758,268 @@ def test_sse_push_logs_helper():
         test_logger.removeHandler(ring)
         test_logger.setLevel(prev_level)
         bootlib.clear_log_buffer()
+
+
+def test_camera_position_axes_mask_and_move(monkeypatch):
+    """Verify camera_position_axes persists and skips disabled axes during move_to_camera."""
+    import copy
+
+    import pytest
+
+    from control import constants, webapp
+    from control.laserhead import base as base_mod
+    from control.laserhead import laserhead
+
+    orig_cfg = copy.deepcopy(constants.CONFIG)
+    orig_pos = laserhead._position.copy()
+    monkeypatch.setattr(webapp, "update_config", lambda: None)
+    monkeypatch.setattr(constants.NVS_STORE, "_save_mock", lambda: None)
+    monkeypatch.setattr(base_mod.NVS_STORE, "_save_mock", lambda: None)
+
+    async def run():
+        client = TestClient(app)
+        await client.post(
+            "/",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            body="password=hex",
+        )
+
+        # Save position with Y disabled [True, False, True]
+        res = await client.post(
+            "/api/calibration/save_camera_pos",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps(
+                {"position": [105.5, 5.2, 12.3], "axes": [True, False, True]}
+            ),
+        )
+        assert res.status_code == 200
+        data = _json(res)
+        assert data["calibration"]["camera_position"] == [105.5, 5.2, 12.3]
+        assert data["calibration"]["camera_position_axes"] == [True, False, True]
+        assert constants.CONFIG["calibration"]["camera_position_axes"] == [
+            True,
+            False,
+            True,
+        ]
+
+        # Moving to camera must keep Y at 42.0 while moving X and Z
+        laserhead._position[:] = [10.0, 42.0, 1.0]
+        res = await client.post("/api/calibration/move_to_camera")
+        assert res.status_code == 200
+        assert _json(res)["mpos"] == pytest.approx([105.5, 42.0, 12.3])
+
+        # Enabling all axes moves Y as well while preserving saved position
+        res = await client.post(
+            "/api/calibration/save_camera_pos",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"axes": [True, True, True]}),
+        )
+        assert res.status_code == 200
+        assert _json(res)["calibration"]["camera_position"] == [105.5, 5.2, 12.3]
+        assert _json(res)["calibration"]["camera_position_axes"] == [True, True, True]
+
+        res = await client.post("/api/calibration/move_to_camera")
+        assert res.status_code == 200
+        assert _json(res)["mpos"] == pytest.approx([105.5, 5.2, 12.3])
+
+        # Disabling all axes performs a no-op move without error
+        res = await client.post(
+            "/api/calibration/save_camera_pos",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"axes": [False, False, False]}),
+        )
+        assert res.status_code == 200
+        laserhead._position[:] = [20.0, 30.0, 4.0]
+        res = await client.post("/api/calibration/move_to_camera")
+        assert res.status_code == 200
+        assert _json(res)["mpos"] == pytest.approx([20.0, 30.0, 4.0])
+
+    try:
+        asyncio.run(run())
+    finally:
+        constants.CONFIG.clear()
+        constants.CONFIG.update(orig_cfg)
+        laserhead._position[:] = orig_pos
+        webapp.devicestate.update()
+
+
+def test_full_calibration_detects_mirrored_camera_frame_and_returns_stage(monkeypatch):
+    """Verify full=True runs visibility -> +0.20mm X-probe -> 1D/2D verify with mirrored camera."""
+    import copy
+
+    import numpy as np
+    import pytest
+
+    from camera import Camera as MockCamera
+    from control import calibration, constants, webapp
+    from control.camera import camera as cam_ctrl
+    from control.laserhead import base as base_mod
+    from control.laserhead import laserhead
+
+    orig_cfg = copy.deepcopy(constants.CONFIG)
+    orig_pos = laserhead._position.copy()
+    true_offsets = {
+        0: (18.0, 28.0),
+        1: (48.0, -18.0),
+        2: (-20.0, -56.0),
+        3: (-110.0, 14.0),
+    }
+    monkeypatch.setattr(MockCamera, "mock_rotation_deg", -89.0)
+    monkeypatch.setattr(MockCamera, "mock_orth_sign", -1)
+    monkeypatch.setattr(MockCamera, "mock_facet_offsets_um", true_offsets)
+    # Start with stale/empty visibility & uncalibrated camera_frame to confirm full=True refreshes all
+    monkeypatch.setitem(constants.CONFIG["calibration"], "visible_pixels", None)
+    monkeypatch.setitem(
+        constants.CONFIG["calibration"],
+        "camera_frame",
+        {
+            "rotation_deg": 0.0,
+            "orth_sign": 1,
+            "measured_scale_um_px": None,
+            "orthogonality_deg": None,
+            "calibrated": False,
+        },
+    )
+    monkeypatch.setattr(calibration, "update_config", lambda: None)
+    monkeypatch.setattr(constants.NVS_STORE, "_save_mock", lambda: None)
+    monkeypatch.setattr(base_mod.NVS_STORE, "_save_mock", lambda: None)
+
+    laserhead._position[:] = [90.0, 10.0, 10.0]
+
+    try:
+        report = asyncio.run(
+            calibration.run_pattern_error(
+                laserhead,
+                cam_ctrl,
+                num_dots=6,
+                calibrate_first=True,
+                exposures_2d=2,
+                verify_before_2d=False,
+                full=True,
+            )
+        )
+        # Stage must return cleanly to its original MPOS after the +0.20 mm X-axis probe
+        assert laserhead.mpos == pytest.approx([90.0, 10.0, 10.0])
+    finally:
+        constants.CONFIG.clear()
+        constants.CONFIG.update(orig_cfg)
+        laserhead._position[:] = orig_pos
+        webapp.devicestate.update()
+
+    assert report["status"] == "success"
+    assert report["passed"] is True
+    assert report["visible_pixels"] is not None
+    cf = report["camera_frame"]
+    assert cf["calibrated"] is True
+    assert cf["orth_sign"] == -1
+    assert abs(cf["rotation_deg"] - (-89.0)) < 1.5
+    assert abs(cf["measured_scale_um_px"] - 4.4) < 0.3
+    assert abs(cf["orthogonality_deg"] - 90.0) < 2.0
+
+    # Verify recovered corr_orth_um matches physical ground-truth signs (NOT inverted!)
+    ref_o = float(np.median([v[1] for v in true_offsets.values()]))
+    for f_entry in report["facets"]:
+        exp_o = true_offsets[int(f_entry["facet"])][1] - ref_o
+        assert abs(f_entry["corr_orth_um"] - exp_o) < 6.0
+    assert report["max_error_after_um"] < 15.0
+
+
+def test_camera_frame_probe_reverses_near_max_x_limit_and_api_full(monkeypatch):
+    """Verify X-probe steps -0.20 mm near max_mm without soft-limit error, and /api full=True."""
+    import copy
+
+    import pytest
+
+    from camera import Camera as MockCamera
+    from control import calibration, constants, webapp
+    from control.laserhead import base as base_mod
+    from control.laserhead import laserhead
+
+    orig_cfg = copy.deepcopy(constants.CONFIG)
+    orig_pos = laserhead._position.copy()
+    monkeypatch.setattr(MockCamera, "mock_rotation_deg", 1.5)
+    monkeypatch.setattr(MockCamera, "mock_orth_sign", -1)
+    monkeypatch.setattr(calibration, "update_config", lambda: None)
+    monkeypatch.setattr(webapp, "update_config", lambda: None)
+    monkeypatch.setattr(constants.NVS_STORE, "_save_mock", lambda: None)
+    monkeypatch.setattr(base_mod.NVS_STORE, "_save_mock", lambda: None)
+
+    # Place X right near max_mm (200.0) so +0.20 mm would exceed soft limit
+    laserhead._position[:] = [199.95, 10.0, 10.0]
+
+    async def run():
+        client = TestClient(app)
+        await client.post(
+            "/",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            body="password=hex",
+        )
+        res = await client.post(
+            "/api/calibration/pattern_error",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"num_dots": 6, "calibrate_first": True, "full": True}),
+        )
+        assert res.status_code == 200
+        return _json(res)
+
+    try:
+        report = asyncio.run(run())
+        assert laserhead.mpos == pytest.approx([199.95, 10.0, 10.0])
+    finally:
+        constants.CONFIG.clear()
+        constants.CONFIG.update(orig_cfg)
+        laserhead._position[:] = orig_pos
+        webapp.devicestate.update()
+
+    assert report["status"] == "success"
+    assert report["passed"] is True
+    assert report["camera_frame"]["calibrated"] is True
+    assert report["camera_frame"]["orth_sign"] == -1
+    assert abs(report["camera_frame"]["rotation_deg"] - 1.5) < 1.5
+
+
+def test_analysis_mode_enforces_min_and_max_calibration_exposure_and_restores(
+    monkeypatch,
+):
+    """Verify calibration enforces 50-200 ms shutter window and restores developer live shutter."""
+    from control import calibration, constants
+    from control.camera import camera
+    from control.laserhead import laserhead
+
+    orig_exp = camera.exposure_ms
+    orig_cfg_exp = constants.CONFIG["calibration"]["camera_exposure_ms"]
+
+    try:
+        # 1. Low live shutter (5 ms for single facet view) -> clamped up to 50 ms in analysis_mode
+        camera.set_exposure_ms(5)
+        assert camera.exposure_ms == 5
+        with camera.analysis_mode():
+            assert camera.exposure_ms == constants.MIN_CALIBRATION_EXPOSURE_MS
+            assert camera.exposure_ms == 50
+        assert camera.exposure_ms == 5
+
+        # 2. High live shutter (1000 ms) -> capped at 200 ms in analysis_mode
+        camera.set_exposure_ms(1000)
+        assert camera.exposure_ms == 1000
+        with camera.analysis_mode():
+            assert camera.exposure_ms == constants.MAX_CALIBRATION_EXPOSURE_MS
+            assert camera.exposure_ms == 200
+        assert camera.exposure_ms == 1000
+
+        # 3. _calc_exposure_reps clamps 5 ms -> 50 ms and 1000 ms -> 200 ms
+        monkeypatch.setitem(constants.CONFIG["calibration"], "camera_exposure_ms", 5)
+        reps_low = calibration._calc_exposure_reps(laserhead)
+        monkeypatch.setitem(constants.CONFIG["calibration"], "camera_exposure_ms", 50)
+        reps_50 = calibration._calc_exposure_reps(laserhead)
+        assert reps_low == reps_50
+
+        monkeypatch.setitem(
+            constants.CONFIG["calibration"], "camera_exposure_ms", 1000
+        )
+        reps_high = calibration._calc_exposure_reps(laserhead)
+        monkeypatch.setitem(constants.CONFIG["calibration"], "camera_exposure_ms", 200)
+        reps_200 = calibration._calc_exposure_reps(laserhead)
+        assert reps_high == reps_200
+    finally:
+        constants.CONFIG["calibration"]["camera_exposure_ms"] = orig_cfg_exp
+        camera.set_exposure_ms(orig_exp)

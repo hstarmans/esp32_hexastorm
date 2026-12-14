@@ -1,26 +1,62 @@
-<div class="card h-100 bg-dark border-secondary" x-data="commands">
-    <div class="card-header border-secondary">
-        <i class="bi bi-file-earmark-code"></i> Print Job
-    </div>
-
-    <div class="card-body d-flex flex-column gap-3 justify-content-center">
-
-        <button class="btn btn-success btn-lg w-100 py-3 shadow-sm" type="button" data-bs-toggle="modal"
-            data-bs-target="#printjobmodal">
-            <i class="bi bi-play-circle-fill me-2"></i> Start Print Job
-        </button>
-
-        <div class="d-flex gap-2">
-            <button class="btn btn-outline-primary w-50" type="button" data-bs-toggle="modal"
-                data-bs-target="#uploadfilemodal">
-                <i class="bi bi-upload"></i> Upload
+<div class="card h-100" x-data="commands">
+    <div class="card-header d-flex justify-content-between align-items-center">
+        <span class="hx-card-title">
+            <i class="bi bi-file-earmark-code"></i> Print Job
+        </span>
+        <div class="d-flex align-items-center gap-1">
+            <button class="btn btn-sm hx-btn-ghost py-0 px-2 d-flex align-items-center gap-1" type="button"
+                    data-bs-toggle="modal" data-bs-target="#uploadfilemodal" title="Upload Pattern or G-code File">
+                <i class="bi bi-upload text-info" style="font-size: 0.78rem;"></i>
+                <span style="font-size: 0.76rem;">Upload</span>
             </button>
-
-            <button class="btn btn-outline-danger w-50" type="button" data-bs-toggle="modal"
-                data-bs-target="#deletefilemodal">
-                <i class="bi bi-trash"></i> Delete
+            <button class="btn btn-sm hx-btn-ghost py-0 px-2" type="button"
+                    data-bs-toggle="modal" data-bs-target="#deletefilemodal" title="Delete File">
+                <i class="bi bi-trash text-danger" style="font-size: 0.78rem;"></i>
             </button>
         </div>
+    </div>
+
+    <div class="card-body d-flex flex-column gap-3 p-3">
+
+        <div class="hx-file-list flex-grow-1">
+            {% if state['files'] %}
+                {% for file in state['files'] %}
+                <div class="hx-file-row">
+                    {% if file.endswith('.gcode') or file.endswith('.nc') or file.endswith('.tap') %}
+                    <i class="bi bi-tools text-warning flex-shrink-0" title="CNC G-code"></i>
+                    {% else %}
+                    <i class="bi bi-brightness-high text-info flex-shrink-0" title="Laser Pattern"></i>
+                    {% endif %}
+                    <span class="font-monospace text-truncate flex-grow-1" style="color: var(--hx-text);" title="{{file}}">{{file}}</span>
+                    <div class="d-flex align-items-center gap-1 flex-shrink-0">
+                        <button type="button" class="hx-btn-icon text-success"
+                                data-file="{{file}}"
+                                @click="window.dispatchEvent(new CustomEvent('hexastorm:select-print-file', { detail: { file: $el.dataset.file } }))"
+                                title="Configure &amp; Start {{file}}">
+                            <i class="bi bi-play-fill"></i>
+                        </button>
+                        <button type="button" class="hx-btn-icon text-danger"
+                                data-file="{{file}}"
+                                @click="window.dispatchEvent(new CustomEvent('hexastorm:select-delete-file', { detail: { file: $el.dataset.file } }))"
+                                title="Delete {{file}}">
+                            <i class="bi bi-trash"></i>
+                        </button>
+                    </div>
+                </div>
+                {% endfor %}
+            {% else %}
+                <div class="text-center py-4 px-2" style="color: var(--hx-text-muted);">
+                    <i class="bi bi-folder2-open fs-3 d-block mb-1 opacity-50"></i>
+                    <div class="small">No job files uploaded yet</div>
+                </div>
+            {% endif %}
+        </div>
+
+        <button class="btn btn-success w-100 py-2 fw-semibold shadow-sm d-flex align-items-center justify-content-center gap-2"
+                type="button" data-bs-toggle="modal" data-bs-target="#printjobmodal">
+            <i class="bi bi-play-circle-fill"></i>
+            <span>Start Print Job</span>
+        </button>
     </div>
 </div>
 
@@ -129,10 +165,10 @@
                             <input class="form-check-input" type="checkbox" role="switch" id="applylaseroffset"
                                 x-model="applyLaserOffset">
                             <label class="form-check-label text-light" for="applylaseroffset">
-                                Apply laser tool offset (spindle origin)
+                                Use Laser Zero / tool offset (X, Y, Z)
                             </label>
                             <div class="form-text text-muted small">
-                                Shifts laser start to WPOS (-offset_x, -offset_y) so PCB exposure aligns with CNC milling zeroed on the spindle.
+                                Moves the laser to Laser Work Zero (0, 0, 0), matching Spindle Zero shifted by (-offset_x, -offset_y, -offset_z) when using both tools.
                             </div>
                         </div>
                     </div>
@@ -207,13 +243,6 @@
         </div>
     </div>
 </div>
-
-<style>
-    /* Zorgt dat x-show animaties niet flikkeren bij laden */
-    [x-cloak] {
-        display: none !important;
-    }
-</style>
 
 <div class="modal fade" id="uploadfilemodal" tabindex="-1" aria-hidden="true"
     x-data="fileUploader([{% for file in state['files'] %}'{{ file }}',{% endfor %}])" @show.bs.modal="reset()"
@@ -347,7 +376,7 @@
             targetZ: 0, 
             coordType: 'workspace',
             syncCurrentPos() {
-                const current = this.coordType === 'workspace' ? $store.machine.wpos : $store.machine.mpos;
+                const current = this.coordType === 'workspace' ? $store.machine.activeWpos : $store.machine.mpos;
                 if (current && current.length >= 3) {
                     this.targetX = Number(current[0].toFixed(2));
                     this.targetY = Number(current[1].toFixed(2));
@@ -357,6 +386,11 @@
          }" x-init="
             syncCurrentPos();
             $watch('coordType', () => syncCurrentPos());
+            $watch('$store.machine.active_tool', () => syncCurrentPos());
+            const modalEl = $el.closest('#gotoModal');
+            if (modalEl) {
+                modalEl.addEventListener('show.bs.modal', () => syncCurrentPos());
+            }
          ">
         <div class="modal-content bg-dark border-secondary text-light">
             <div class="modal-header border-secondary">
@@ -371,7 +405,7 @@
                         <input type="radio" class="btn-check" name="coordType" id="coordWorkspace" value="workspace"
                             x-model="coordType" checked>
                         <label class="btn btn-outline-primary btn-sm" for="coordWorkspace">
-                            Workspace (WPOS)
+                            <span x-text="$store.machine.active_tool === 'laser' ? 'Workspace (Laser WPOS)' : 'Workspace (Spindle WPOS)'">Workspace (WPOS)</span>
                         </label>
 
                         <input type="radio" class="btn-check" name="coordType" id="coordMachine" value="machine"
@@ -429,7 +463,7 @@
                 <button type="button" class="btn btn-sm btn-outline-secondary" data-bs-dismiss="modal">Cancel</button>
                 <button type="button" class="btn btn-sm btn-primary" data-bs-dismiss="modal"
                     :disabled="!moveX && !moveY && !moveZ" @click="
-                            const current = coordType === 'workspace' ? $store.machine.wpos : $store.machine.mpos;
+                            const current = coordType === 'workspace' ? $store.machine.activeWpos : $store.machine.mpos;
                             const posX = moveX ? targetX : current[0];
                             const posY = moveY ? targetY : current[1];
                             const posZ = moveZ ? targetZ : current[2];

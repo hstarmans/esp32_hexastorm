@@ -27,6 +27,8 @@ except ImportError:
     }
 from hexastorm.config import PlatformConfig
 
+from .constants import MAX_CALIBRATION_EXPOSURE_MS, MIN_CALIBRATION_EXPOSURE_MS
+
 logger = logging.getLogger(__name__)
 
 __all__ = [
@@ -50,22 +52,32 @@ class AnalysisModeContext:
         controller: "CameraController",
         frame_size: int = FrameSize.SVGA,
         pixel_format: int = PixelFormat.GRAYSCALE,
+        min_exposure_ms: int = MIN_CALIBRATION_EXPOSURE_MS,
+        max_exposure_ms: int = MAX_CALIBRATION_EXPOSURE_MS,
     ):
         self.controller = controller
         self.target_frame_size = frame_size
         self.target_pixel_format = pixel_format
+        self.min_exposure_ms = min_exposure_ms
+        self.max_exposure_ms = max_exposure_ms
         self.prev_frame_size = None
         self.prev_pixel_format = None
+        self.prev_exposure_ms = None
 
     def __enter__(self):
         self.prev_frame_size = self.controller.current_frame_size
         self.prev_pixel_format = self.controller.current_pixel_format
+        self.prev_exposure_ms = self.controller.exposure_ms
         self.controller.reconfigure(
             frame_size=self.target_frame_size,
             pixel_format=self.target_pixel_format,
             fb_count=1,
         )
-        self.controller.set_exposure_ms(self.controller.exposure_ms)
+        eff_ms = min(
+            self.max_exposure_ms,
+            max(self.min_exposure_ms, int(self.prev_exposure_ms)),
+        )
+        self.controller.set_exposure_ms(eff_ms)
         return self.controller
 
     def __exit__(self, exc_type, exc_val, exc_tb):
@@ -75,7 +87,12 @@ class AnalysisModeContext:
                 pixel_format=self.prev_pixel_format,
                 fb_count=self.controller.web_fb_count,
             )
-            self.controller.set_exposure_ms(self.controller.exposure_ms)
+            restore_ms = (
+                self.prev_exposure_ms
+                if self.prev_exposure_ms is not None
+                else self.controller.exposure_ms
+            )
+            self.controller.set_exposure_ms(restore_ms)
         except Exception as e:  # noqa: BLE001
             logger.error(f"Error restoring camera display mode: {e}")
 
@@ -172,10 +189,16 @@ class CameraController:
         self,
         frame_size=FrameSize.SVGA,
         pixel_format=PixelFormat.GRAYSCALE,
+        min_exposure_ms: int = MIN_CALIBRATION_EXPOSURE_MS,
+        max_exposure_ms: int = MAX_CALIBRATION_EXPOSURE_MS,
     ):
         """Context manager to enter analysis mode and restore web mode on exit."""
         return AnalysisModeContext(
-            self, frame_size=frame_size, pixel_format=pixel_format
+            self,
+            frame_size=frame_size,
+            pixel_format=pixel_format,
+            min_exposure_ms=min_exposure_ms,
+            max_exposure_ms=max_exposure_ms,
         )
 
     def _ensure_cam(self):

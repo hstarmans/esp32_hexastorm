@@ -22,6 +22,8 @@ else:
 OV2640_PIXEL_SIZE_UM = 2.2
 SVGA_PIXEL_SIZE_UM = OV2640_PIXEL_SIZE_UM * 2.0
 CALIBRATION_TOLERANCE_UM = 30.0
+MIN_CALIBRATION_EXPOSURE_MS = 50
+MAX_CALIBRATION_EXPOSURE_MS = 200
 
 
 class SafeNVS:
@@ -397,6 +399,19 @@ def get_firmware_version():
 def get_fpga_version():
     """Return the active FPGA gateware version from frozen build_info, falling back to CONFIG."""
     return _get_build_version("FPGA_VERSION", "fpga")
+
+
+def get_asset_version() -> str:
+    """Return build ID for static asset cache-busting, falling back to a static version."""
+    try:
+        from . import build_info
+
+        build_id = getattr(build_info, "BUILD_ID", None)
+        if build_id:
+            return str(build_id)
+    except ImportError:
+        pass
+    return "14"
 
 
 if ESP32:

@@ -265,7 +265,7 @@ class BaseLaserhead:
             "printingtime": 0,
             "exposureperline": 1,
             "singlefacet": False,
-            "apply_laser_offset": False,
+            "apply_laser_offset": True,
             "laserpower": 130,
             "filename": "no file name",
             "workspace_origin": [0.0, 0.0, 0.0],
@@ -287,6 +287,9 @@ class BaseLaserhead:
             "components": components,
             "mpos": self.mpos,
             "wpos": self.wpos,
+            "laser_wpos": self.laser_wpos,
+            "active_tool": self.active_tool,
+            "tools_linked": self.tools_linked,
         }
         self._state: "dict[str, Any]" = state
 
@@ -309,6 +312,42 @@ class BaseLaserhead:
     def wpos(self):
         """Get workspace position (mpos - work_offset) for both numpy and list types."""
         return (self._position - self._work_offset).tolist()
+
+    def get_laser_offset(self) -> list[float]:
+        """Return [offset_x, offset_y, offset_z] in mm from CONFIG['tools']['laser']."""
+        laser_tool = constants.CONFIG.get("tools", {}).get("laser", {})
+        return [
+            float(laser_tool.get("offset_x", 0.0)),
+            float(laser_tool.get("offset_y", 0.0)),
+            float(laser_tool.get("offset_z", 0.0)),
+        ]
+
+    @property
+    def active_tool(self) -> str:
+        """Return active coordinate tool: 'spindle' or 'laser'."""
+        active = constants.CONFIG.get("tools", {}).get("active", "laser")
+        return "spindle" if active == "spindle" else "laser"
+
+    @property
+    def tools_linked(self) -> bool:
+        """Return whether Laser and Spindle work zeroes move together cleanly."""
+        return bool(constants.CONFIG.get("tools", {}).get("linked", True))
+
+    @property
+    def laser_wpos(self):
+        """Get workspace position in Laser coordinates (spindle wpos + laser_offset)."""
+        offset_arr = np.array(self.get_laser_offset(), dtype=NP_FLOAT)
+        return (self._position - self._work_offset + offset_arr).tolist()
+
+    def resolve_tool_position(
+        self, position, absolute=True, workspace=False, tool=None
+    ) -> list[float]:
+        """Convert tool workspace coordinates into spindle workspace coordinates if needed."""
+        pos = [float(x) for x in position]
+        if absolute and workspace and tool == "laser":
+            offset = self.get_laser_offset()
+            return [pos[i] - offset[i] for i in range(min(3, len(pos)))]
+        return pos
 
     # --- SYNCHRONOUS COORDINATE HELPERS ---
     # These execute instant vector math and save to NVS, without blocking the hardware loop.
@@ -343,16 +382,65 @@ class BaseLaserhead:
 
         self._save_position()
 
-    def _update_workspace_zero(self, axes=None):
+    def _update_workspace_zero(self, axes=None, tool=None, linked=None):
         """Calculates and applies the new workspace offset based on current machine position."""
         if axes is None:
             axes = [1, 1, 1]
 
+        is_linked = self.tools_linked if linked is None else bool(linked)
+        laser_offset = self.get_laser_offset()
+
+        if not is_linked and tool in ("laser", "spindle"):
+            axis_keys = ("offset_x", "offset_y", "offset_z")
+            tools_cfg = constants.CONFIG.setdefault("tools", {})
+            laser_cfg = tools_cfg.setdefault("laser", {})
+            offset_changed = False
+            for i in range(min(3, len(axes))):
+                if axes[i] == 1:
+                    if tool == "laser":
+                        # Keep Spindle Zero (_work_offset[i]) fixed; update tool offset so laser_wpos[i] == 0
+                        laser_cfg[axis_keys[i]] = round(
+                            float(self._work_offset[i] - self._position[i]), 3
+                        )
+                    else:
+                        # Keep Laser Zero (_work_offset[i] - laser_offset[i]) fixed; move Spindle Zero to _position[i]
+                        old_laser_zero = float(self._work_offset[i]) - laser_offset[i]
+                        self._work_offset[i] = self._position[i]
+                        laser_cfg[axis_keys[i]] = round(
+                            float(self._work_offset[i]) - old_laser_zero, 3
+                        )
+                    offset_changed = True
+            if offset_changed:
+                constants.update_config()
+            self._save_position()
+            return
+
         for i in range(len(axes)):
             if axes[i] == 1:
-                # To make WPOS 0, the offset must equal the current MPOS
-                self._work_offset[i] = self._position[i]
+                if tool == "laser":
+                    # Make laser_wpos[i] == 0: _position[i] - _work_offset[i] + offset[i] == 0
+                    self._work_offset[i] = self._position[i] + laser_offset[i]
+                else:
+                    # To make Spindle WPOS 0, the offset must equal the current MPOS
+                    self._work_offset[i] = self._position[i]
         self._save_position()
+
+    def teach_laser_offset(self) -> dict[str, float]:
+        """Compute and persist laser offset (Spindle Zero - current Laser MPOS)."""
+        offsets = [
+            round(float(self._work_offset[i] - self._position[i]), 3) for i in range(3)
+        ]
+        tools_cfg = constants.CONFIG.setdefault("tools", {})
+        laser_cfg = tools_cfg.setdefault("laser", {})
+        laser_cfg["offset_x"] = offsets[0]
+        laser_cfg["offset_y"] = offsets[1]
+        laser_cfg["offset_z"] = offsets[2]
+        constants.update_config()
+        return {
+            "offset_x": offsets[0],
+            "offset_y": offsets[1],
+            "offset_z": offsets[2],
+        }
 
     def _validate_target_position(self, position, absolute=True, workspace=False):
         """Validate target position against axis min/max soft limits."""
@@ -426,10 +514,12 @@ class BaseLaserhead:
         self._update_home_coordinates(axes)
         await self.notify_listeners()
 
-    async def set_workspace_zero(self, axes=None):
+    async def set_workspace_zero(self, axes=None, tool=None, linked=None):
         """Mock workspace zero."""
-        logger.info(f"Mock setting workspace zero for axes {axes}.")
-        self._update_workspace_zero(axes)
+        logger.info(
+            f"Mock setting workspace zero for axes {axes} (tool={tool}, linked={linked})."
+        )
+        self._update_workspace_zero(axes, tool=tool, linked=linked)
         await self.notify_listeners()
 
     # --- SYSTEM CONTROL METHODS ---
@@ -512,6 +602,9 @@ class BaseLaserhead:
         """Dynamically populates the current coordinates into the state dictionary."""
         self._state["mpos"] = self.mpos
         self._state["wpos"] = self.wpos
+        self._state["laser_wpos"] = self.laser_wpos
+        self._state["active_tool"] = self.active_tool
+        self._state["tools_linked"] = self.tools_linked
         return self._state
 
     @property
@@ -1112,22 +1205,23 @@ class BaseLaserhead:
                     self._save_position()
 
                 start_x, start_y = 0.0, 0.0
+                current_wpos_z = float(self.wpos[2])
+                start_z = current_wpos_z
                 if cfg_print.get("apply_laser_offset", False):
-                    laser_tool = constants.CONFIG.get("tools", {}).get("laser", {})
-                    offset_x = float(laser_tool.get("offset_x", 0.0))
-                    offset_y = float(laser_tool.get("offset_y", 0.0))
+                    offset_x, offset_y, offset_z = self.get_laser_offset()
                     start_x = -offset_x
                     start_y = -offset_y
+                    if float(self._work_offset[2]) != 0.0 or offset_z != 0.0:
+                        start_z = -offset_z
                     logger.info(
-                        f"Applying laser tool offset ({offset_x}, {offset_y}) mm: "
-                        f"moving to WPOS ({start_x}, {start_y})."
+                        f"Applying laser tool offset ({offset_x}, {offset_y}, {offset_z}) mm: "
+                        f"moving to WPOS ({start_x}, {start_y}, {start_z})."
                     )
                 else:
                     logger.info("Moving to workspace origin (WPOS 0, 0).")
-                current_wpos_z = float(self.wpos[2])
                 try:
                     await self.gotopoint(
-                        [start_x, start_y, current_wpos_z],
+                        [start_x, start_y, start_z],
                         absolute=True,
                         workspace=True,
                         check_sensors=False,
@@ -1269,10 +1363,15 @@ class BaseLaserhead:
         logger.info("Waiting for stopline to execute.")
         await self.wait_fifo_empty()
         await self.synchronize(False)
-        logger.info("Returning laser head to workspace origin (WPOS 0, 0).")
+        if cfg_print.get("apply_laser_offset", False):
+            logger.info(
+                f"Returning laser head to Laser Zero (WPOS {start_x}, {start_y})."
+            )
+        else:
+            logger.info("Returning laser head to workspace origin (WPOS 0, 0).")
         current_wpos_z = float(self.wpos[2])
         await self.gotopoint(
-            [0.0, 0.0, current_wpos_z],
+            [start_x, start_y, current_wpos_z],
             absolute=True,
             workspace=True,
             check_sensors=False,

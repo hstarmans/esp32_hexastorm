@@ -1,78 +1,97 @@
-<div class="card h-100 bg-dark border-secondary" x-data="commands">
-    
-    <div class="card-header border-secondary">
-        <i class="bi bi-cpu"></i> Machine Peripherals
+<div class="card h-100" x-data="commands">
+
+    <div class="card-header d-flex justify-content-between align-items-center">
+        <span class="hx-card-title"><i class="bi bi-cpu"></i> Machine Peripherals</span>
     </div>
 
-    <div class="card-body d-flex flex-column gap-3 justify-content-center">
-        
-        <div class="row g-2 mb-2">
+    <div class="card-body d-flex flex-column gap-3 p-3">
+
+        <div class="row g-2">
             <div class="col-6">
-                <button type="button" 
-                        class="btn w-100 py-3 d-flex flex-column align-items-center justify-content-center gap-2"
-                        :class="$store.machine.components.laser ? 'btn-danger' : 'btn-outline-secondary'"
+                <button type="button"
+                        class="btn w-100 hx-tile d-flex flex-column align-items-center justify-content-center gap-1"
+                        :class="$store.machine.components.laser ? 'hx-tile-danger' : ''"
                         @click="toggleLaser()">
-                    <i class="bi fs-4" :class="$store.machine.components.laser ? 'bi-brightness-high-fill' : 'bi-brightness-high'"></i>
-                    <span class="small fw-bold" x-text="$store.machine.components.laser ? 'Laser ARMED' : 'Laser OFF'"></span>
+                    <span class="hx-dot position-absolute top-0 end-0 m-2"
+                          :class="$store.machine.components.laser ? 'hx-dot-danger' : 'bg-secondary opacity-50'"></span>
+                    <i class="bi fs-4 mb-1"
+                       :class="$store.machine.components.laser ? 'bi-brightness-high-fill text-danger' : 'bi-brightness-high text-secondary'"></i>
+                    <span class="fw-semibold" style="font-size: 0.84rem;">Laser</span>
+                    <span class="font-monospace text-uppercase" style="font-size: 0.68rem; letter-spacing: 0.06em;"
+                          :class="$store.machine.components.laser ? 'text-danger fw-bold' : 'text-secondary'"
+                          x-text="$store.machine.components.laser ? 'ARMED' : 'OFF'">OFF</span>
                 </button>
             </div>
 
             <div class="col-6">
-                <button type="button" 
-                        class="btn w-100 py-3 d-flex flex-column align-items-center justify-content-center gap-2"
-                        :class="$store.machine.components.rotating ? 'btn-success' : 'btn-outline-secondary'"
+                <button type="button"
+                        class="btn w-100 hx-tile d-flex flex-column align-items-center justify-content-center gap-1"
+                        :class="$store.machine.components.rotating ? 'hx-tile-success' : ''"
                         @click="togglePrism()">
-                    <i class="bi fs-4" :class="['bi-fan', $store.machine.components.rotating ? 'spin-animation' : '']"></i>
-                    <span class="small fw-bold" x-text="$store.machine.components.rotating ? 'Motor SPINNING' : 'Motor OFF'"></span>
+                    <span class="hx-dot position-absolute top-0 end-0 m-2"
+                          :class="$store.machine.components.rotating ? 'hx-dot-online' : 'bg-secondary opacity-50'"></span>
+                    <i class="bi fs-4 mb-1"
+                       :class="['bi-fan', $store.machine.components.rotating ? 'spin-animation text-success' : 'text-secondary']"></i>
+                    <span class="fw-semibold" style="font-size: 0.84rem;">Polygon Motor</span>
+                    <span class="font-monospace text-uppercase" style="font-size: 0.68rem; letter-spacing: 0.06em;"
+                          :class="$store.machine.components.rotating ? 'text-success fw-bold' : 'text-secondary'"
+                          x-text="$store.machine.components.rotating ? 'SPINNING' : 'OFF'">OFF</span>
                 </button>
             </div>
         </div>
 
-        <hr class="border-secondary opacity-25 my-1">
-
-        <div class="row g-3">
-            
-            <div class="col-12 col-md-6" 
+        <div class="d-flex flex-column gap-2">
+            <div class="hx-slider-box"
                  x-data="{ tempSpindle: $store.machine.components.spindle }"
                  x-init="$watch('$store.machine.components.spindle', v => tempSpindle = v)">
-                
                 <div class="d-flex justify-content-between align-items-center mb-1">
-                    <span class="small text-warning fw-bold">
-                        <i class="bi bi-gear-wide-connected" :class="$store.machine.components.spindle > 0 ? 'spin-animation' : ''"></i> Spindle Speed
+                    <span class="small fw-semibold d-flex align-items-center gap-2" style="color: var(--hx-text);">
+                        <i class="bi bi-gear-wide-connected text-warning"
+                           :class="$store.machine.components.spindle > 0 ? 'spin-animation' : ''"></i>
+                        <span>Spindle Speed</span>
                     </span>
-                    <span class="badge bg-warning text-dark font-monospace" 
-                          x-text="Math.round((tempSpindle / 255) * 100) + '%'"></span>
+                    <span class="badge font-monospace"
+                          style="background-color: rgba(245, 158, 11, 0.16); color: var(--hx-amber); border: 1px solid rgba(245, 158, 11, 0.3);"
+                          x-text="Math.round((tempSpindle / 255) * 100) + '%'">0%</span>
                 </div>
-                
-                <input type="range" class="form-range" min="0" max="255" 
+                <input type="range" class="form-range hx-range m-0" style="--range-color: var(--hx-amber);"
+                       min="0" max="255"
                        x-model.number="tempSpindle"
                        @change="setSpindle(tempSpindle)">
             </div>
 
-            <div class="col-12 col-md-6" 
+            <div class="hx-slider-box"
                  x-data="{ tempFan: $store.machine.components.fan }"
                  x-init="$watch('$store.machine.components.fan', v => tempFan = v)">
-                
                 <div class="d-flex justify-content-between align-items-center mb-1">
-                    <span class="small text-info fw-bold">
-                        <i class="bi bi-fan" :class="$store.machine.components.fan > 0 ? 'spin-animation' : ''"></i> Fan Speed
+                    <span class="small fw-semibold d-flex align-items-center gap-2" style="color: var(--hx-text);">
+                        <i class="bi bi-fan text-info"
+                           :class="$store.machine.components.fan > 0 ? 'spin-animation' : ''"></i>
+                        <span>Fan Speed</span>
                     </span>
-                    <span class="badge bg-info text-dark font-monospace" 
-                          x-text="Math.round((tempFan / 255) * 100) + '%'"></span>
+                    <span class="badge font-monospace"
+                          style="background-color: rgba(56, 189, 248, 0.16); color: var(--hx-z); border: 1px solid rgba(56, 189, 248, 0.3);"
+                          x-text="Math.round((tempFan / 255) * 100) + '%'">0%</span>
                 </div>
-                
-                <input type="range" class="form-range" min="0" max="255" 
+                <input type="range" class="form-range hx-range m-0" style="--range-color: var(--hx-z);"
+                       min="0" max="255"
                        x-model.number="tempFan"
                        @change="setFan(tempFan)">
             </div>
-
         </div>
 
-        <button class="btn btn-outline-warning w-100 py-2" 
-                type="button" 
-                data-bs-toggle="modal" 
+        <button class="btn hx-btn-ghost w-100 py-2 px-3 mt-auto d-flex justify-content-between align-items-center"
+                type="button"
+                data-bs-toggle="modal"
                 data-bs-target="#diodemodal">
-            <i class="bi bi-activity"></i> Run Diode Diagnostic
+            <span class="small fw-semibold d-flex align-items-center gap-2">
+                <i class="bi bi-activity text-warning"></i>
+                <span>Diode Diagnostic</span>
+            </span>
+            <span class="badge font-monospace"
+                  style="font-size: 0.68rem;"
+                  :class="$store.machine.components.diodetest === null ? 'bg-dark border border-secondary text-secondary' : ($store.machine.components.diodetest.passed ? 'bg-success bg-opacity-25 text-success border border-success' : 'bg-danger bg-opacity-25 text-danger border border-danger')"
+                  x-text="$store.machine.components.diodetest === null ? 'Run' : ($store.machine.components.diodetest.passed ? 'Passed' : 'Failed')">Run</span>
         </button>
     </div>
 
@@ -216,13 +235,3 @@
         </div>
     </div>
 </div>
-
-<style>
-    /* Animate any element given the 'spin-animation' class */
-    .spin-animation {
-        animation: spin 1s linear infinite;
-        display: inline-block;
-        transform-origin: center; 
-    }
-    @keyframes spin { 100% { transform: rotate(360deg); } }
-</style>

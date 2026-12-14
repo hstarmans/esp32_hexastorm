@@ -13,42 +13,47 @@
       @keyframes pulse-opacity { 0% { opacity: 0.5; } 50% { opacity: 1; } 100% { opacity: 0.5; } }
     </style>
   </head>
-  <body class="d-flex align-items-center py-4 bg-body-tertiary">
-    
+  <body class="d-flex align-items-center py-4">
+
     <main class="form-signin w-100 m-auto">
-      
-      <div class="text-center mb-4">
-          <i class="bi bi-hexagon mb-2 logo-pulse" style="font-size: 3rem; color: var(--bs-body-color);"></i>
-          <h1 class="h3 fw-bold text-uppercase" style="letter-spacing: 2px;">Hexastorm</h1>
-          <p class="text-secondary small">Secure Control System</p>
-      </div>
-
-      {% if login_fail %}
-      <div class="alert alert-danger d-flex align-items-center p-2" role="alert">
-           <i class="bi bi-exclamation-triangle-fill flex-shrink-0 me-2"></i>
-           <div class="small">Incorrect credentials</div>
-      </div>
-      {% endif %}
-
-      <form method="post">
-        <div class="form-floating mb-3">
-          <input name="password"
-                 type="password"
-                 class="form-control bg-dark border-secondary text-light"
-                 id="floatingPassword"
-                 placeholder="Password"
-                 autocomplete="current-password"
-                 required
-                 autofocus>
-          <label for="floatingPassword" class="text-muted">Password</label>
+      <div class="card p-4">
+        <div class="text-center mb-4">
+            <svg class="hx-logo-svg logo-pulse text-info mx-auto mb-2" width="46" height="46" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <polygon points="12,2.5 20.23,7.25 20.23,16.75 12,21.5 3.77,16.75 3.77,7.25"
+                         stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+            </svg>
+            <h1 class="h4 fw-bold text-uppercase mb-1" style="letter-spacing: 2px;">Hexastorm</h1>
+            <p class="small mb-0" style="color: var(--hx-text-muted);">Laser Direct Imager Control</p>
         </div>
 
-        <button class="btn btn-light w-100 py-2 fw-bold" type="submit">
-            Enter System <i class="bi bi-arrow-right-short"></i>
-        </button>
-        
-        <p class="mt-5 mb-3 text-body-secondary text-center small">© Hexastorm 2025</p>
-      </form>
+        {% if login_fail %}
+        <div class="alert alert-danger d-flex align-items-center p-2 mb-3" role="alert">
+             <i class="bi bi-exclamation-triangle-fill flex-shrink-0 me-2"></i>
+             <div class="small">Incorrect credentials</div>
+        </div>
+        {% endif %}
+
+        <form method="post">
+          <div class="form-floating mb-3">
+            <input name="password"
+                   type="password"
+                   class="form-control text-light border-secondary"
+                   style="background-color: var(--hx-inset);"
+                   id="floatingPassword"
+                   placeholder="Password"
+                   autocomplete="current-password"
+                   required
+                   autofocus>
+            <label for="floatingPassword" class="text-muted">Password</label>
+          </div>
+
+          <button class="btn btn-light w-100 py-2 fw-bold" type="submit">
+              Enter System <i class="bi bi-arrow-right-short"></i>
+          </button>
+        </form>
+      </div>
+
+      <p class="mt-4 mb-0 text-center small" style="color: var(--hx-text-muted);">Hexastorm Controller</p>
     </main>
 
     {% include 'base_footer.html' %}

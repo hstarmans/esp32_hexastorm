@@ -1,53 +1,76 @@
 <div x-data="commands">
-    <nav class="navbar navbar-dark bg-dark border-bottom border-secondary mb-4 p-3">
-        <div class="container-fluid" style="max-width: 1200px;">
-            
-            <a href="/" class="navbar-brand d-flex align-items-center gap-2">
-                <i class="bi bi-hexagon logo-spin" style="font-size: 1.2rem;"></i>
-                <span class="fw-bold text-uppercase" 
-                      style="letter-spacing: 1.5px; font-family: system-ui, -apple-system, sans-serif;">
-                    Hexastorm
+    <nav class="navbar navbar-dark hx-navbar mb-3 py-2 px-3">
+        <div class="container-fluid px-0" style="max-width: 1200px;">
+
+            <div class="d-flex align-items-center gap-3">
+                <a href="/" class="navbar-brand d-flex align-items-center gap-2 m-0 py-1">
+                    <svg class="hx-logo-svg hx-logo-spin text-info" width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                        <polygon points="12,2.5 20.23,7.25 20.23,16.75 12,21.5 3.77,16.75 3.77,7.25"
+                                 stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" />
+                    </svg>
+                    <span class="fw-bold text-uppercase"
+                          style="letter-spacing: 1.8px; font-size: 0.98rem; font-family: system-ui, -apple-system, sans-serif;">
+                        Hexastorm
+                    </span>
+                </a>
+
+                <span class="hx-status-pill d-none d-sm-inline-flex"
+                      :title="$store.machine.estop ? 'Emergency Stop active' : (!$store.machine.connected ? 'Waiting for controller SSE stream' : ($store.machine.printing ? 'Job active' : 'Connected to controller'))">
+                    <span class="hx-dot"
+                          :class="$store.machine.estop ? 'hx-dot-danger' : (!$store.machine.connected ? 'hx-dot-warn' : ($store.machine.printing ? ($store.machine.paused ? 'hx-dot-warn' : 'hx-dot-info') : 'hx-dot-online'))"></span>
+                    <span x-text="$store.machine.estop ? 'E-Stop' : (!$store.machine.connected ? 'Connecting' : ($store.machine.printing ? ($store.machine.paused ? 'Paused' : 'Printing') : 'Online'))">Online</span>
                 </span>
-            </a>
+            </div>
 
             <div class="d-flex align-items-center gap-2">
-                <span class="navbar-text me-3 d-none d-sm-inline small">
-                    <i class="bi bi-circle-fill text-success" style="font-size: 0.6em; vertical-align: middle;"></i> 
-                    System Online
-                </span>
-                
-                <button type="button" class="btn btn-sm btn-danger fw-bold shadow-sm me-1" x-show="!$store.machine.estop" @click="abort()" title="Emergency Abort: Halts all motors, resets FPGA FIFOs, and turns off laser">
-                    <i class="bi bi-octagon-fill me-1"></i> ABORT
-                </button>
-                <button type="button" class="btn btn-sm btn-warning fw-bold shadow-sm me-1" x-show="$store.machine.estop" @click="resetEstop()" title="Reset Emergency Stop and restore hardware">
-                    <i class="bi bi-arrow-counterclockwise me-1"></i> RESET / UNLOCK
-                </button>
-                
-                <button type="button" 
-                        class="btn btn-sm d-flex align-items-center gap-1 shadow-sm"
-                        :class="$store.machine.showCamera ? 'btn-warning text-dark fw-bold' : 'btn-outline-warning'" 
-                        @click="$store.machine.toggleCamera()" 
+                <button type="button"
+                        class="btn btn-sm d-flex align-items-center gap-1"
+                        :class="$store.machine.showCamera ? 'btn-warning text-dark fw-semibold' : 'hx-btn-ghost'"
+                        @click="$store.machine.toggleCamera()"
                         title="Toggle Camera Calibration View">
-                    <i class="bi bi-camera-fill"></i>
-                    <span>Camera</span>
-                    <i class="bi" :class="$store.machine.showCamera ? 'bi-chevron-up' : 'bi-chevron-down'" style="font-size: 0.75rem;"></i>
-                </button>
-                
-                <button type="button" class="btn btn-sm btn-outline-info" data-bs-toggle="modal" data-bs-target="#settingsModal">
-                    <i class="bi bi-gear-fill"></i> Settings
+                    <i class="bi bi-camera-fill" :class="$store.machine.showCamera ? '' : 'text-warning'"></i>
+                    <span class="d-none d-md-inline">Camera</span>
+                    <i class="bi" :class="$store.machine.showCamera ? 'bi-chevron-up' : 'bi-chevron-down'" style="font-size: 0.7rem;"></i>
                 </button>
 
-                <button type="button" class="btn btn-sm btn-outline-secondary" data-bs-toggle="modal" data-bs-target="#logModal" title="Developer Tools (Logs, Console, Files)" aria-label="Developer Tools">
+                <button type="button" class="btn btn-sm hx-btn-ghost d-flex align-items-center gap-1" data-bs-toggle="modal" data-bs-target="#settingsModal" title="Machine Settings">
+                    <i class="bi bi-sliders"></i>
+                    <span class="d-none d-md-inline">Settings</span>
+                </button>
+
+                <button type="button" class="btn btn-sm hx-btn-ghost" data-bs-toggle="modal" data-bs-target="#logModal" title="Developer Tools (Logs, Console, Files)" aria-label="Developer Tools">
                     <i class="bi bi-terminal"></i>
                 </button>
-                
-                <button type="button" class="btn btn-sm btn-outline-light" data-bs-toggle="modal" data-bs-target="#rebootModal" @click="resetRebootState()">
-                    <i class="bi bi-arrow-counterclockwise"></i> Reboot
+
+                <div class="dropdown">
+                    <button type="button" class="btn btn-sm hx-btn-ghost dropdown-toggle" data-bs-toggle="dropdown" aria-expanded="false" title="System &amp; Session" aria-label="System Menu">
+                        <i class="bi bi-power"></i>
+                    </button>
+                    <ul class="dropdown-menu dropdown-menu-end dropdown-menu-dark border-secondary shadow-lg" style="background-color: var(--hx-surface); min-width: 11rem;">
+                        <li>
+                            <button type="button" class="dropdown-item d-flex align-items-center gap-2 small" data-bs-toggle="modal" data-bs-target="#rebootModal" @click="resetRebootState()">
+                                <i class="bi bi-arrow-counterclockwise text-warning"></i>
+                                <span>Reboot Controller</span>
+                            </button>
+                        </li>
+                        <li><hr class="dropdown-divider border-secondary my-1"></li>
+                        <li>
+                            <a href="/logout" class="dropdown-item d-flex align-items-center gap-2 small text-danger">
+                                <i class="bi bi-box-arrow-right"></i>
+                                <span>Logout</span>
+                            </a>
+                        </li>
+                    </ul>
+                </div>
+
+                <span class="hx-divider-v d-none d-sm-inline-block"></span>
+
+                <button type="button" class="btn btn-sm btn-danger fw-bold px-3 shadow-sm" x-show="!$store.machine.estop" @click="abort()" title="Emergency Abort: Halts all motors, resets FPGA FIFOs, and turns off laser">
+                    <i class="bi bi-octagon-fill me-1"></i>ABORT
                 </button>
-                
-                <a href="/logout" class="btn btn-sm btn-outline-danger">
-                    <i class="bi bi-box-arrow-right"></i> Logout
-                </a>
+                <button type="button" class="btn btn-sm btn-warning text-dark fw-bold px-3 shadow-sm" x-show="$store.machine.estop" x-cloak @click="resetEstop()" title="Reset Emergency Stop and restore hardware">
+                    <i class="bi bi-arrow-counterclockwise me-1"></i>UNLOCK
+                </button>
             </div>
         </div>
     </nav>
@@ -407,27 +430,6 @@
 
 
 <style>
-    /* 20 seconds for a full rotation = very subtle */
-    .logo-spin {
-        animation: rotate-center 20s linear infinite;
-        transform-origin: center;
-    }
-
-    @keyframes rotate-center {
-        0% { transform: rotate(0deg); }
-        100% { transform: rotate(360deg); }
-    }
-    
-    /* Optional: Fix for active tab styling in dark mode */
-    .nav-tabs .nav-link.active {
-        background-color: #212529 !important; /* matches bg-dark */
-        border-color: #6c757d #6c757d #212529 !important; /* matches border-secondary */
-        color: #0dcaf0 !important; /* Bootstrap Info blue for active tab text */
-    }
-    .nav-tabs .nav-link:hover {
-        border-color: #6c757d;
-    }
-
     .dev-log-grid {
         display: grid;
         grid-template-columns: 10.5rem 15.5rem 4.8rem minmax(0, 1fr);

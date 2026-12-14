@@ -10,85 +10,205 @@
     {% include 'printingstate.html' %}
 
     <div id="controlstate"
-        class="container-fluid"
+        class="container-fluid pb-4"
         {% if state.get('printing', False) %}style="max-width: 1200px; display: none;"{% else %}style="max-width: 1200px;"{% endif %}
         x-data="movement"
         x-show="!$store.machine.printing"
         x-cloak>
 
-        <div class="row g-2 mb-4">
-            <div class="col-12">
-                <div class="card bg-black border-secondary shadow-sm">
-                    <div class="card-body py-3 font-monospace fs-4">
-                        <div class="d-grid justify-content-center align-items-center"
-                            style="grid-template-columns: auto repeat(3, minmax(130px, auto)); column-gap: 1.5rem; row-gap: 0.5rem; font-variant-numeric: tabular-nums;">
-                            <div class="text-secondary fw-bold text-end pe-2">MPos</div>
-                            <div class="text-danger fw-bold text-start"><span class="me-1">X:</span><span
-                                    x-text="$store.machine.mpos[0].toFixed(2)"></span></div>
-                            <div class="text-success fw-bold text-start"><span class="me-1">Y:</span><span
-                                    x-text="$store.machine.mpos[1].toFixed(2)"></span></div>
-                            <div class="text-info fw-bold text-start"><span class="me-1">Z:</span><span
-                                    x-text="$store.machine.mpos[2].toFixed(2)"></span></div>
+        <!-- Position Readout (DRO) -->
+        <div class="card mb-3" x-data="commands">
+            <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
+                <div class="d-flex align-items-center flex-wrap gap-2">
+                    <span class="hx-card-title">
+                        <i class="bi bi-crosshair"></i> Position Readout
+                    </span>
+                    <div class="btn-group btn-group-sm" role="group" aria-label="Active Tool">
+                        <button type="button" class="btn py-0 px-2"
+                                :class="$store.machine.active_tool === 'laser' ? 'btn-info text-dark fw-semibold' : 'btn-outline-secondary'"
+                                @click="setActiveTool('laser')"
+                                title="Display and zero Laser focal spot coordinates">
+                            <i class="bi bi-brightness-high"></i> Laser
+                        </button>
+                        <button type="button" class="btn py-0 px-2"
+                                :class="$store.machine.active_tool === 'spindle' ? 'btn-warning text-dark fw-semibold' : 'btn-outline-secondary'"
+                                @click="setActiveTool('spindle')"
+                                title="Display and zero CNC Spindle coordinates">
+                            <i class="bi bi-tools"></i> Spindle
+                        </button>
+                    </div>
+                    <button type="button" class="btn btn-sm py-0 px-2 d-flex align-items-center gap-1"
+                            :class="$store.machine.tools_linked ? 'btn-outline-secondary' : 'btn-warning text-dark fw-semibold'"
+                            @click="toggleToolsLinked()"
+                            :title="$store.machine.tools_linked
+                                ? 'Linked: zeroing Laser or Spindle shifts both together (keeps tool offset). Click to unlink and teach offsets independently.'
+                                : 'Unlinked: zeroing Laser or Spindle updates only that tool and automatically teaches the offset between them. Click to link again.'">
+                        <i class="bi" :class="$store.machine.tools_linked ? 'bi-link-45deg' : 'bi-unlock'"></i>
+                        <span class="small" x-text="$store.machine.tools_linked ? 'Linked' : 'Unlinked'">Linked</span>
+                    </button>
+                </div>
 
-                            <div class="text-primary fw-bold text-end pe-2">WPos</div>
-                            <div class="text-danger fw-bold text-start"><span class="me-1">X:</span><span
-                                    x-text="$store.machine.wpos[0].toFixed(2)"></span></div>
-                            <div class="text-success fw-bold text-start"><span class="me-1">Y:</span><span
-                                    x-text="$store.machine.wpos[1].toFixed(2)"></span></div>
-                            <div class="text-info fw-bold text-start"><span class="me-1">Z:</span><span
-                                    x-text="$store.machine.wpos[2].toFixed(2)"></span></div>
+                <div class="d-flex align-items-center flex-wrap gap-2">
+                    <button type="button" class="btn btn-sm hx-btn-ghost py-1 px-2 d-flex align-items-center gap-1"
+                            @click="setWorkspaceZero([1,1,1])"
+                            :title="'Zero ' + ($store.machine.active_tool === 'laser' ? 'Laser' : 'Spindle') + ' Work Coordinates (WPos = 0,0,0)'">
+                        <i class="bi bi-geo-alt text-info"></i>
+                        <span class="small">Zero All</span>
+                    </button>
+                    <button type="button" class="btn btn-sm hx-btn-ghost py-1 px-2 d-flex align-items-center gap-1"
+                            @click="goToWorkZero()"
+                            :title="'Move ' + ($store.machine.active_tool === 'laser' ? 'Laser' : 'Spindle') + ' to Work Zero (0,0,0)'">
+                        <i class="bi bi-bullseye text-success"></i>
+                        <span class="small">Go to Zero</span>
+                    </button>
+                    <button type="button" class="btn btn-sm hx-btn-ghost py-1 px-2 d-flex align-items-center gap-1"
+                            @click="homeAxes([1,1,1])"
+                            title="Home All Axes (X, Y, Z)">
+                        <i class="bi bi-house-fill text-secondary"></i>
+                        <span class="small">Home All</span>
+                    </button>
+                    <button type="button" class="btn btn-sm hx-btn-ghost py-1 px-2 d-flex align-items-center gap-1"
+                            data-bs-toggle="modal" data-bs-target="#gotoModal"
+                            title="Move to specific coordinates">
+                        <i class="bi bi-box-arrow-in-right text-primary"></i>
+                        <span class="small">Go To</span>
+                    </button>
+                </div>
+            </div>
+
+            <div class="card-body p-3">
+                <div class="row g-3">
+                    <!-- X Axis -->
+                    <div class="col-12 col-md-4">
+                        <div class="hx-dro-card" style="--axis-color: var(--hx-x);">
+                            <div class="d-flex justify-content-between align-items-center mb-2">
+                                <div class="d-flex align-items-center gap-2">
+                                    <span class="hx-axis-badge">X</span>
+                                    <span class="text-uppercase fw-semibold" style="font-size: 0.68rem; letter-spacing: 0.06em; color: var(--hx-text-muted);"
+                                          x-text="$store.machine.active_tool === 'laser' ? 'Laser WPos' : 'Spindle WPos'">WPos</span>
+                                </div>
+                                <div class="d-flex align-items-center gap-1">
+                                    <button type="button" class="hx-btn-icon font-monospace fw-semibold"
+                                            @click="setWorkspaceZero([1,0,0])"
+                                            :title="'Zero ' + ($store.machine.active_tool === 'laser' ? 'Laser' : 'Spindle') + ' X'">
+                                        =0
+                                    </button>
+                                    <button type="button" class="hx-btn-icon"
+                                            @click="homeAxes([1,0,0])" title="Home X Axis">
+                                        <i class="bi bi-house"></i>
+                                    </button>
+                                </div>
+                            </div>
+                            <div class="d-flex align-items-baseline justify-content-between"
+                                 role="button" data-bs-toggle="modal" data-bs-target="#gotoModal"
+                                 title="Click to open Rapid Go To">
+                                <div class="font-monospace hx-dro-wpos">
+                                    <span x-text="$store.machine.activeWpos[0].toFixed(2)">0.00</span><span class="hx-dro-unit">mm</span>
+                                </div>
+                            </div>
+                            <div class="hx-dro-mpos d-flex justify-content-between align-items-center font-monospace">
+                                <span style="font-size: 0.68rem; letter-spacing: 0.05em;">MPOS</span>
+                                <span><span x-text="$store.machine.mpos[0].toFixed(2)">0.00</span> mm</span>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Y Axis -->
+                    <div class="col-12 col-md-4">
+                        <div class="hx-dro-card" style="--axis-color: var(--hx-y);">
+                            <div class="d-flex justify-content-between align-items-center mb-2">
+                                <div class="d-flex align-items-center gap-2">
+                                    <span class="hx-axis-badge">Y</span>
+                                    <span class="text-uppercase fw-semibold" style="font-size: 0.68rem; letter-spacing: 0.06em; color: var(--hx-text-muted);"
+                                          x-text="$store.machine.active_tool === 'laser' ? 'Laser WPos' : 'Spindle WPos'">WPos</span>
+                                </div>
+                                <div class="d-flex align-items-center gap-1">
+                                    <button type="button" class="hx-btn-icon font-monospace fw-semibold"
+                                            @click="setWorkspaceZero([0,1,0])"
+                                            :title="'Zero ' + ($store.machine.active_tool === 'laser' ? 'Laser' : 'Spindle') + ' Y'">
+                                        =0
+                                    </button>
+                                    <button type="button" class="hx-btn-icon"
+                                            @click="homeAxes([0,1,0])" title="Home Y Axis">
+                                        <i class="bi bi-house"></i>
+                                    </button>
+                                </div>
+                            </div>
+                            <div class="d-flex align-items-baseline justify-content-between"
+                                 role="button" data-bs-toggle="modal" data-bs-target="#gotoModal"
+                                 title="Click to open Rapid Go To">
+                                <div class="font-monospace hx-dro-wpos">
+                                    <span x-text="$store.machine.activeWpos[1].toFixed(2)">0.00</span><span class="hx-dro-unit">mm</span>
+                                </div>
+                            </div>
+                            <div class="hx-dro-mpos d-flex justify-content-between align-items-center font-monospace">
+                                <span style="font-size: 0.68rem; letter-spacing: 0.05em;">MPOS</span>
+                                <span><span x-text="$store.machine.mpos[1].toFixed(2)">0.00</span> mm</span>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Z Axis -->
+                    <div class="col-12 col-md-4">
+                        <div class="hx-dro-card" style="--axis-color: var(--hx-z);">
+                            <div class="d-flex justify-content-between align-items-center mb-2">
+                                <div class="d-flex align-items-center gap-2">
+                                    <span class="hx-axis-badge">Z</span>
+                                    <span class="text-uppercase fw-semibold" style="font-size: 0.68rem; letter-spacing: 0.06em; color: var(--hx-text-muted);"
+                                          x-text="$store.machine.active_tool === 'laser' ? 'Laser WPos' : 'Spindle WPos'">WPos</span>
+                                </div>
+                                <div class="d-flex align-items-center gap-1">
+                                    <button type="button" class="hx-btn-icon font-monospace fw-semibold"
+                                            @click="setWorkspaceZero([0,0,1])"
+                                            :title="'Zero ' + ($store.machine.active_tool === 'laser' ? 'Laser' : 'Spindle') + ' Z'">
+                                        =0
+                                    </button>
+                                    <button type="button" class="hx-btn-icon"
+                                            @click="homeAxes([0,0,1])" title="Home Z Axis">
+                                        <i class="bi bi-house"></i>
+                                    </button>
+                                </div>
+                            </div>
+                            <div class="d-flex align-items-baseline justify-content-between"
+                                 role="button" data-bs-toggle="modal" data-bs-target="#gotoModal"
+                                 title="Click to open Rapid Go To">
+                                <div class="font-monospace hx-dro-wpos">
+                                    <span x-text="$store.machine.activeWpos[2].toFixed(2)">0.00</span><span class="hx-dro-unit">mm</span>
+                                </div>
+                            </div>
+                            <div class="hx-dro-mpos d-flex justify-content-between align-items-center font-monospace">
+                                <span style="font-size: 0.68rem; letter-spacing: 0.05em;">MPOS</span>
+                                <span><span x-text="$store.machine.mpos[2].toFixed(2)">0.00</span> mm</span>
+                            </div>
                         </div>
                     </div>
                 </div>
             </div>
         </div>
-        <div class="row g-4 justify-content-center">
-            <div class="col-12 col-lg-5">
-                <div class="card h-100 bg-dark border-secondary" x-data="commands">
-                    <div class="card-header border-secondary d-flex justify-content-between align-items-center">
-                        <span><i class="bi bi-arrows-move"></i> Motion Control</span>
-                        <button type="button" class="btn btn-sm btn-outline-primary" data-bs-toggle="modal"
-                            data-bs-target="#gotoModal">
-                            <i class="bi bi-box-arrow-in-right"></i> Go To...
-                        </button>
+
+        <div class="row g-3 justify-content-center">
+            <div class="col-12 col-lg-4">
+                <div class="card h-100" x-data="commands">
+                    <div class="card-header d-flex justify-content-between align-items-center">
+                        <span class="hx-card-title"><i class="bi bi-arrows-move"></i> Motion Control</span>
+                        <span class="font-monospace small" style="color: var(--hx-text-muted); font-size: 0.72rem;" x-text="step + ' mm'">10 mm</span>
                     </div>
-                    <div class="card-body">
-                        <div class="d-flex justify-content-center align-items-center gap-3 mb-4 mt-2">
-                            <div style="width: 180px;">
+                    <div class="card-body d-flex flex-column justify-content-between p-3">
+                        <div class="d-flex justify-content-center align-items-end gap-4 my-2">
+                            <div class="text-center">
+                                <div class="text-uppercase fw-semibold mb-2" style="font-size: 0.66rem; letter-spacing: 0.08em; color: var(--hx-text-muted);">XY Stage</div>
                                 {% include 'XYmovement.html' %}
                             </div>
 
-                            <div style="width: 60px;">
+                            <div class="text-center">
+                                <div class="text-uppercase fw-semibold mb-2" style="font-size: 0.66rem; letter-spacing: 0.08em; color: var(--hx-text-muted);">Z Axis</div>
                                 {% include 'Zmovement.html' %}
-                            </div>
-
-                            <div class="d-flex flex-column gap-1 justify-content-center" style="width: 3.5rem;">
-                                <button type="button"
-                                    class="btn btn-sm btn-outline-danger d-flex align-items-center justify-content-center"
-                                    style="height: 2.4rem;" @click="setWorkspaceZero([1,0,0])" title="Zero Workspace X">
-                                    <span class="fw-bold text-uppercase" style="font-size: 0.75rem;">X=0</span>
-                                </button>
-                                <button type="button"
-                                    class="btn btn-sm btn-outline-success d-flex align-items-center justify-content-center"
-                                    style="height: 2.4rem;" @click="setWorkspaceZero([0,1,0])" title="Zero Workspace Y">
-                                    <span class="fw-bold text-uppercase" style="font-size: 0.75rem;">Y=0</span>
-                                </button>
-                                <button type="button"
-                                    class="btn btn-sm btn-outline-info d-flex align-items-center justify-content-center"
-                                    style="height: 2.4rem;" @click="setWorkspaceZero([0,0,1])" title="Zero Workspace Z">
-                                    <span class="fw-bold text-uppercase" style="font-size: 0.75rem;">Z=0</span>
-                                </button>
-                                <button type="button"
-                                    class="btn btn-sm btn-primary d-flex align-items-center justify-content-center"
-                                    style="height: 2.4rem;" @click="setWorkspaceZero([1,1,1])"
-                                    title="Zero Workspace All Axes">
-                                    <i class="bi bi-geo-alt-fill" style="font-size: 0.85rem;"></i>
-                                </button>
                             </div>
                         </div>
 
-                        <hr class="border-secondary opacity-25">
-                        {% include 'steps.html' %}
+                        <div class="mt-3 pt-3" style="border-top: 1px solid var(--hx-border);">
+                            {% include 'steps.html' %}
+                        </div>
                     </div>
                 </div>
             </div>
@@ -97,13 +217,13 @@
                 {% include 'peripherals.html' %}
             </div>
 
-            <div class="col-12 col-lg-3">
+            <div class="col-12 col-lg-4">
                 {% include 'general.html' %}
             </div>
 
         </div>
 
-        <div class="row g-4 justify-content-center mt-1">
+        <div class="row g-3 justify-content-center mt-1">
             <div class="col-12">
                 {% include 'camera_panel.html' %}
             </div>
@@ -154,7 +274,7 @@
         </div>
     </div>
 
-    <script src="static/home.js?v=11"></script>
+    <script src="static/home.js?v={{ state.get('asset_version', '14') }}"></script>
     {% include 'base_footer.html' %}
 </body>
 

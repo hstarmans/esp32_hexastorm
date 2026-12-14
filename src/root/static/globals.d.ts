@@ -19,9 +19,11 @@ declare var Alpine: Alpine;
 interface Window {
     api: {
         post(url: string, payload?: any): Promise<void>;
-        gotopoint(position: number[], absolute?: boolean, workspace?: boolean): void;
+        gotopoint(position: number[], absolute?: boolean, workspace?: boolean, tool?: string | null): void;
+        setActiveTool(tool: string): void;
+        setToolsLinked(linked: boolean): void;
         clearError(): void;
-        saveCameraPos(position?: number[]): void;
+        saveCameraPos(position?: number[] | null, axes?: boolean[] | null): void;
         moveToCamera(): void;
         setCameraExposure(exposure_ms: number): void;
         [key: string]: any;
@@ -45,7 +47,7 @@ interface PrintLauncher extends AlpineComponent {
     isStarting: boolean;
     homeBeforePrint: boolean;
     useCustomStart: boolean;
-    
+
     init(): void;
     detectMode(filename: string): void;
     startPrint(): Promise<void>;

@@ -29,6 +29,7 @@
 /**
  * @typedef {Object} Calibration
  * @property {number[]} [camera_position] - Camera target position [x, y, z]
+ * @property {boolean[]} [camera_position_axes] - Active axes mask [x, y, z] for camera moves
  * @property {number} [camera_exposure_ms] - Camera exposure time in ms
  * @property {number} [alignment_laser_power] - Optional alignment laser power
  */
@@ -42,7 +43,11 @@
  * @property {Components} components - Hardware status
  * @property {Calibration} [calibration] - Camera calibration & offsets
  * @property {number[]} mpos - Machine position mm [x, y, z]
- * @property {number[]} wpos - Workspace position mm [x, y, z]
+ * @property {number[]} wpos - Spindle workspace position mm [x, y, z]
+ * @property {number[]} [laser_wpos] - Laser workspace position mm [x, y, z]
+ * @property {'laser'|'spindle'} [active_tool] - Active coordinate tool
+ * @property {boolean} [tools_linked] - Whether Laser & Spindle zeroes move together cleanly
+ * @property {{active?: string, linked?: boolean, laser?: {offset_x: number, offset_y: number, offset_z: number}}} [tools] - Tool offsets config
  * @property {number} [notauthorized] - Optional flag if session is invalid
  * @property {string} [status] - Optional operational status message
  * @property {string|null} [error_message] - Optional error message from print job
@@ -70,7 +75,7 @@ document.addEventListener("alpine:init", () => {
                 let data = null;
                 try {
                     data = await res.json();
-                } catch (_) {}
+                } catch (_) { }
 
                 if (!res.ok) {
                     const errorMsg = data?.error || data?.error_message || res.statusText || "Request failed";
@@ -98,9 +103,31 @@ document.addEventListener("alpine:init", () => {
          * @param {number[]} position 
          * @param {boolean} [absolute=true] 
          * @param {boolean} [workspace=false] 
+         * @param {string|null} [tool=null]
          */
-        gotopoint(position, absolute = true, workspace = false) {
-            this.post('/gotopoint', { position, absolute, workspace });
+        gotopoint(position, absolute = true, workspace = false, tool = null) {
+            /** @type {Record<string, any>} */
+            const payload = { position, absolute, workspace };
+            if (tool) {
+                payload.tool = tool;
+            }
+            this.post('/gotopoint', payload);
+        },
+
+        /**
+         * Switch active workspace coordinate tool ('laser' | 'spindle')
+         * @param {string} tool
+         */
+        setActiveTool(tool) {
+            this.post('/api/tools/active', { tool });
+        },
+
+        /**
+         * Set whether Laser and Spindle work zeroes stay linked when zeroing
+         * @param {boolean} linked
+         */
+        setToolsLinked(linked) {
+            this.post('/api/tools/linked', { linked: Boolean(linked) });
         },
 
         /**
@@ -111,11 +138,20 @@ document.addEventListener("alpine:init", () => {
         },
 
         /**
-         * Save camera calibration position (machine coordinates)
-         * @param {number[]} [position]
+         * Save camera calibration position and/or active axes mask [x, y, z]
+         * @param {number[] | null} [position]
+         * @param {boolean[] | null} [axes]
          */
-        saveCameraPos(position) {
-            this.post('/api/calibration/save_camera_pos', position ? { position } : {});
+        saveCameraPos(position = null, axes = null) {
+            /** @type {{ position?: number[], axes?: boolean[] }} */
+            const payload = {};
+            if (position !== null && position !== undefined) {
+                payload.position = position;
+            }
+            if (axes !== null && axes !== undefined) {
+                payload.axes = axes;
+            }
+            this.post('/api/calibration/save_camera_pos', payload);
         },
 
         /**
@@ -216,14 +252,15 @@ document.addEventListener("alpine:init", () => {
          * @param {boolean} [calibrate_first=true]
          * @param {boolean} [background=false]
          * @param {string} [slicer='analytical']
+         * @param {boolean} [full=false]
          * @returns {Promise<any>}
          */
-        async runPatternError(num_dots = 6, calibrate_first = true, background = false, slicer = 'analytical') {
+        async runPatternError(num_dots = 6, calibrate_first = true, background = false, slicer = 'analytical', full = false) {
             try {
                 const res = await fetch('/api/calibration/pattern_error', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ num_dots, calibrate_first, background, slicer })
+                    body: JSON.stringify({ num_dots, calibrate_first, background, slicer, full })
                 });
                 if (!res.ok) {
                     const err = await res.text();
@@ -262,6 +299,7 @@ document.addEventListener("alpine:init", () => {
 
     // 2. GLOBAL MACHINE STORE
     Alpine.store('machine', {
+        connected: false,
         printing: false,
         paused: false,
         estop: false,
@@ -281,9 +319,17 @@ document.addEventListener("alpine:init", () => {
 
         calibration: {
             camera_position: [90.0, 0.0, 10.0],
+            camera_position_axes: [true, false, true],
             camera_exposure_ms: 200,
             alignment_laser_power: 30,
             visible_pixels: null,
+            camera_frame: {
+                rotation_deg: 0.0,
+                orth_sign: 1,
+                measured_scale_um_px: null,
+                orthogonality_deg: null,
+                calibrated: false
+            },
             bounds_active: false,
             facets: {},
             last_report: null,
@@ -323,7 +369,16 @@ document.addEventListener("alpine:init", () => {
         },
         error_message: null,
         mpos: [0.00, 0.00, 0.00], // machine position in mm
-        wpos: [0.00, 0.00, 0.00], // workspace position in mm
+        wpos: [0.00, 0.00, 0.00], // spindle workspace position in mm
+        laser_wpos: [0.00, 0.00, 0.00], // laser workspace position in mm
+        /** @type {'laser'|'spindle'} */
+        active_tool: 'laser',
+        tools_linked: true,
+        tools: {
+            active: 'laser',
+            linked: true,
+            laser: { offset_x: 0.0, offset_y: 0.0, offset_z: 0.0 }
+        },
 
         estimatedRemainingTime: 'Calculating...',
 
@@ -352,12 +407,25 @@ document.addEventListener("alpine:init", () => {
                 return;
             }
 
+            this.connected = true;
             this.printing = data.printing;
             this.paused = data.paused || false;
             this.estop = data.estop || false;
             this.job = data.job;
             this.mpos = data.mpos;
             this.wpos = data.wpos;
+            this.laser_wpos = data.laser_wpos || data.wpos;
+            if (data.active_tool === 'spindle' || data.active_tool === 'laser') {
+                this.active_tool = data.active_tool;
+            }
+            if (typeof data.tools_linked === 'boolean') {
+                this.tools_linked = data.tools_linked;
+            } else if (data.tools && typeof data.tools.linked === 'boolean') {
+                this.tools_linked = data.tools.linked;
+            }
+            if (data.tools) {
+                this.tools = data.tools;
+            }
 
             if (this.job && this.job.currentline >= 50 && this.job.totallines && this.job.printingtime > 0) {
                 const timePerLine = this.job.printingtime / this.job.currentline;
@@ -406,6 +474,14 @@ document.addEventListener("alpine:init", () => {
         get progressPercent() {
             if (!this.job || this.job.totallines === 0) return 0;
             return Math.round((this.job.currentline / this.job.totallines) * 100);
+        },
+
+        /**
+         * Workspace coordinates for whichever tool ('laser' or 'spindle') is active
+         * @returns {number[]}
+         */
+        get activeWpos() {
+            return this.active_tool === 'laser' ? this.laser_wpos : this.wpos;
         }
     });
 
@@ -463,14 +539,35 @@ document.addEventListener("alpine:init", () => {
         /** @param {number} value */
         setFan(value) { api.post('/control/fan', { value: value }); },
 
+        /** @param {'laser'|'spindle'} tool */
+        setActiveTool(tool) { api.setActiveTool(tool); },
+
+        toggleToolsLinked() {
+            api.setToolsLinked(!Alpine.store('machine').tools_linked);
+        },
+
         /** @param {number[]} [axes=[1, 1, 1]] */
-        setWorkspaceZero(axes = [1, 1, 1]) { api.post('/setworkspacezero', { axes: axes }); },
+        setWorkspaceZero(axes = [1, 1, 1]) {
+            api.post('/setworkspacezero', {
+                axes: axes,
+                tool: Alpine.store('machine').active_tool,
+                linked: Alpine.store('machine').tools_linked
+            });
+        },
+
+        goToWorkZero() {
+            api.gotopoint([0, 0, 0], true, true, Alpine.store('machine').active_tool);
+        },
+
+        /** @param {number[]} [axes=[1, 1, 1]] */
+        homeAxes(axes = [1, 1, 1]) { api.post('/home', { axes: axes }); },
 
         /** * @param {number[]} position 
          * @param {boolean} [workspace=true] 
          */
         goto(position, workspace = true) {
-            api.gotopoint(position, true, workspace);
+            const tool = workspace ? Alpine.store('machine').active_tool : null;
+            api.gotopoint(position, true, workspace, tool);
         },
 
         stopPrint() { api.post('/print/control', { action: 'stop' }); },
@@ -522,7 +619,7 @@ document.addEventListener("alpine:init", () => {
                                 window.location.reload();
                                 return;
                             }
-                        } catch (_) {}
+                        } catch (_) { }
                     }
 
                     if (this.countdown <= 0) {
@@ -663,6 +760,22 @@ document.addEventListener("alpine:init", () => {
                 this.confirming = false;
                 this.errorMessage = '';
             });
+
+            window.addEventListener('hexastorm:select-delete-file', (ev) => {
+                const file = ev instanceof CustomEvent ? ev.detail?.file : '';
+                if (!file) return;
+                // @ts-ignore
+                const select = this.$refs.fileSelector;
+                if (select) select.value = file;
+                this.selectedFile = file;
+                this.errorMessage = '';
+                this.confirming = true;
+                const modalEl = document.getElementById('deletefilemodal');
+                if (modalEl) {
+                    // @ts-ignore
+                    bootstrap.Modal.getOrCreateInstance(modalEl).show();
+                }
+            });
         },
 
         requestConfirm() {
@@ -726,7 +839,7 @@ document.addEventListener("alpine:init", () => {
         posY: 0,
         posZ: 0,
         singleFacet: false,
-        applyLaserOffset: false,
+        applyLaserOffset: true,
         laneWidthCorrection: 0,
         isStarting: false,
         homeBeforePrint: false,
@@ -745,6 +858,18 @@ document.addEventListener("alpine:init", () => {
             this.$watch('selectedFile', (value) => {
                 // Typen dwingen naar string om "undefined" errors te voorkomen
                 this.detectMode(String(value));
+            });
+
+            window.addEventListener('hexastorm:select-print-file', (ev) => {
+                const file = ev instanceof CustomEvent ? ev.detail?.file : '';
+                if (!file) return;
+                this.selectedFile = file;
+                this.detectMode(file);
+                const modalEl = document.getElementById('printjobmodal');
+                if (modalEl) {
+                    // @ts-ignore
+                    bootstrap.Modal.getOrCreateInstance(modalEl).show();
+                }
             });
         },
 
@@ -830,17 +955,33 @@ document.addEventListener("alpine:init", () => {
             z: { steps_mm: 0, microstep_resolution: 16, current: 0, homing_dir: -1, offset_mm: 0, min_mm: 0, max_mm: 100, direction_inverted: false, stallguard_threshold: 0, coolstep_threshold: 0 }
         },
         tools: {
-            laser: { offset_x: 0, offset_y: 0 }
+            active: 'laser',
+            linked: true,
+            laser: { offset_x: 0, offset_y: 0, offset_z: 0 }
         },
+        isTeachingOffset: false,
+        teachOffsetMessage: '',
+        teachOffsetError: '',
         calibration: {
             camera_position: [90.0, 0.0, 10.0],
+            camera_position_axes: [true, false, true],
             camera_exposure_ms: 200,
-            alignment_laser_power: 30
+            alignment_laser_power: 30,
+            camera_frame: {
+                rotation_deg: 0.0,
+                orth_sign: 1,
+                measured_scale_um_px: null,
+                orthogonality_deg: null,
+                calibrated: false
+            }
         },
         defaultprint: {
             lanewidth_correction: 0
         },
         isLoading: false,
+        isSaving: false,
+        saveStatus: '',
+        saveMessage: '',
 
         /** * Automatically fetch settings from the backend when this component initializes 
          */
@@ -854,9 +995,18 @@ document.addEventListener("alpine:init", () => {
                     // Merge incoming data over the stubbed defaults
                     this.wifi_login = { ...this.wifi_login, ...data.wifi_login };
                     this.motors = { ...this.motors, ...data.motors };
-                    this.tools = { ...this.tools, ...data.tools };
+                    if (data.tools) {
+                        this.tools = {
+                            ...this.tools,
+                            ...data.tools,
+                            laser: { ...this.tools.laser, ...(data.tools.laser || {}) }
+                        };
+                    }
                     if (data.calibration) {
                         this.calibration = { ...this.calibration, ...data.calibration };
+                    }
+                    if (!Array.isArray(this.calibration.camera_position_axes) || this.calibration.camera_position_axes.length < 3) {
+                        this.calibration.camera_position_axes = [true, false, true];
                     }
                     this.defaultprint = { ...this.defaultprint, ...data.defaultprint };
                 } else {
@@ -867,12 +1017,83 @@ document.addEventListener("alpine:init", () => {
             } finally {
                 this.isLoading = false;
             }
+
+            const modalEl = document.getElementById('settingsModal');
+            if (modalEl) {
+                modalEl.addEventListener('show.bs.modal', () => {
+                    // @ts-ignore
+                    const storeCal = Alpine.store('machine')?.calibration;
+                    if (storeCal?.camera_position) {
+                        this.calibration.camera_position = [...storeCal.camera_position];
+                    }
+                    if (Array.isArray(storeCal?.camera_position_axes) && storeCal.camera_position_axes.length >= 3) {
+                        this.calibration.camera_position_axes = storeCal.camera_position_axes.slice(0, 3).map(Boolean);
+                    }
+                    // @ts-ignore
+                    const storeTools = Alpine.store('machine')?.tools;
+                    if (storeTools) {
+                        this.tools = {
+                            ...this.tools,
+                            ...storeTools,
+                            laser: { ...this.tools.laser, ...(storeTools.laser || {}) }
+                        };
+                    }
+                    this.teachOffsetMessage = '';
+                    this.teachOffsetError = '';
+                });
+            }
+        },
+
+        async teachLaserOffset() {
+            this.isTeachingOffset = true;
+            this.teachOffsetMessage = '';
+            this.teachOffsetError = '';
+            try {
+                const res = await fetch('/api/tools/teach_laser_offset', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({})
+                });
+                const data = await res.json();
+                if (!res.ok) {
+                    throw new Error(data?.error || res.statusText || 'Failed to teach laser offset');
+                }
+                // @ts-ignore
+                Alpine.store('machine').update(data);
+                if (data.tools) {
+                    this.tools = {
+                        ...this.tools,
+                        ...data.tools,
+                        laser: { ...this.tools.laser, ...(data.tools.laser || {}) }
+                    };
+                }
+                const l = this.tools.laser;
+                this.teachOffsetMessage = `Taught: X=${Number(l.offset_x).toFixed(3)}, Y=${Number(l.offset_y).toFixed(3)}, Z=${Number(l.offset_z).toFixed(3)} mm`;
+            } catch (err) {
+                this.teachOffsetError = err instanceof Error ? err.message : String(err);
+            } finally {
+                this.isTeachingOffset = false;
+            }
+        },
+
+        /**
+         * Toggle whether a camera axis [0=X, 1=Y, 2=Z] is active for Go to Camera Position
+         * @param {number} idx
+         */
+        toggleCameraAxis(idx) {
+            const cur = Array.isArray(this.calibration.camera_position_axes) && this.calibration.camera_position_axes.length >= 3
+                ? this.calibration.camera_position_axes
+                : [true, false, true];
+            this.calibration.camera_position_axes = cur.slice(0, 3).map((v, i) => (i === idx ? !v : Boolean(v)));
         },
 
         /**
          * Save the modified settings back to the JSON file on the ESP32
          */
         async saveSettings() {
+            this.isSaving = true;
+            this.saveStatus = '';
+            this.saveMessage = '';
             try {
                 const res = await fetch('/api/settings', {
                     method: 'POST',
@@ -887,15 +1108,33 @@ document.addEventListener("alpine:init", () => {
                 });
 
                 if (res.ok) {
-                    // Keep Alpine global store in sync
+                    // Keep Alpine global store in sync without overwriting runtime task fields
                     // @ts-ignore
-                    Alpine.store('machine').calibration = JSON.parse(JSON.stringify(this.calibration));
-                    alert("Settings saved successfully! For network changes, a reboot is required for changes to take effect.");
+                    const storeMachine = Alpine.store('machine');
+                    storeMachine.calibration = {
+                        ...storeMachine.calibration,
+                        ...JSON.parse(JSON.stringify(this.calibration))
+                    };
+                    if (this.tools) {
+                        storeMachine.tools = JSON.parse(JSON.stringify(this.tools));
+                    }
+                    this.saveStatus = 'saved';
+                    this.saveMessage = 'Saved. Network changes require a reboot.';
+                    setTimeout(() => {
+                        if (this.saveStatus === 'saved') {
+                            this.saveStatus = '';
+                            this.saveMessage = '';
+                        }
+                    }, 4000);
                 } else {
-                    alert("Failed to save settings.");
+                    this.saveStatus = 'error';
+                    this.saveMessage = 'Failed to save settings.';
                 }
             } catch (err) {
-                alert("Error saving settings: " + err);
+                this.saveStatus = 'error';
+                this.saveMessage = 'Error saving settings: ' + (err instanceof Error ? err.message : String(err));
+            } finally {
+                this.isSaving = false;
             }
         },
 
@@ -1142,6 +1381,37 @@ document.addEventListener("alpine:init", () => {
             baseW: 586,
             baseH: 440,
 
+            /** @param {number} idx */
+            camAxisEnabled(idx) {
+                // @ts-ignore
+                const axes = Alpine.store('machine').calibration?.camera_position_axes;
+                if (Array.isArray(axes) && axes.length >= 3) {
+                    return Boolean(axes[idx]);
+                }
+                return idx !== 1;
+            },
+
+            /** @param {number} idx */
+            toggleCamAxis(idx) {
+                const nextAxes = [0, 1, 2].map((i) => (i === idx ? !this.camAxisEnabled(i) : this.camAxisEnabled(i)));
+                // @ts-ignore
+                const cal = Alpine.store('machine').calibration;
+                if (cal) {
+                    cal.camera_position_axes = nextAxes;
+                }
+                window.api.saveCameraPos(null, nextAxes);
+            },
+
+            saveCurrentCamPos() {
+                // @ts-ignore
+                const machine = Alpine.store('machine');
+                const cur = machine.calibration?.camera_position || [90.0, 0.0, 10.0];
+                const mpos = machine.mpos || [0.0, 0.0, 0.0];
+                const axes = [0, 1, 2].map((i) => this.camAxisEnabled(i));
+                const nextPos = [0, 1, 2].map((i) => (axes[i] ? mpos[i] : cur[i]));
+                window.api.saveCameraPos(nextPos, axes);
+            },
+
             updateBaseSize() {
                 // @ts-ignore
                 const vp = this.$refs.camViewport;
@@ -1271,9 +1541,25 @@ document.addEventListener("alpine:init", () => {
                 const dxUm = (b.xPx - a.xPx) * pitch;
                 const dyUm = (b.yPx - a.yPx) * pitch;
                 const distUm = Math.hypot(dxUm, dyUm);
+                // @ts-ignore
+                const cf = Alpine.store('machine')?.calibration?.camera_frame;
+                const calibrated = Boolean(cf?.calibrated);
+                let duUm = dxUm;
+                let dvUm = dyUm;
+                if (calibrated) {
+                    const rad = (Number(cf.rotation_deg || 0) * Math.PI) / 180.0;
+                    const c = Math.cos(rad);
+                    const s = Math.sin(rad);
+                    const osign = Number(cf.orth_sign || 1) < 0 ? -1 : 1;
+                    duUm = dxUm * c + dyUm * s;
+                    dvUm = osign * (-dxUm * s + dyUm * c);
+                }
                 return {
+                    calibrated,
                     dxUm: dxUm.toFixed(1),
                     dyUm: dyUm.toFixed(1),
+                    duUm: duUm.toFixed(1),
+                    dvUm: dvUm.toFixed(1),
                     distUm: distUm.toFixed(1),
                     pass: distUm <= 30.0
                 };
@@ -2134,10 +2420,20 @@ function initializeSocket() {
 
     stateSocket.onopen = () => {
         sseFailures = 0;
+        // @ts-ignore
+        if (window.Alpine?.store('machine')) {
+            // @ts-ignore
+            Alpine.store('machine').connected = true;
+        }
     };
 
     stateSocket.onmessage = (event) => {
         sseFailures = 0;
+        // @ts-ignore
+        if (window.Alpine?.store('machine')) {
+            // @ts-ignore
+            Alpine.store('machine').connected = true;
+        }
         window.dispatchEvent(new CustomEvent('hexastorm:heartbeat'));
         if (event.type === 'ping' || event.data === 'ping') return;
 
@@ -2159,6 +2455,11 @@ function initializeSocket() {
 
     stateSocket.onerror = (_err) => {
         sseFailures++;
+        // @ts-ignore
+        if (window.Alpine?.store('machine')) {
+            // @ts-ignore
+            Alpine.store('machine').connected = false;
+        }
         console.log(`SSE connection lost (${sseFailures}), retrying in 2s...`);
         if (sseFailures === 3) {
             // @ts-ignore

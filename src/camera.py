@@ -83,6 +83,7 @@ class Camera:
     mock_v_stage_mm = 0.0
     mock_preview_facet = None
     mock_rotation_deg = 1.5
+    mock_orth_sign = 1
     mock_facet_offsets_um: ClassVar[dict[int, tuple[float, float]]] = {
         0: (14.0, -9.0),
         1: (-44.0, 36.0),
@@ -140,6 +141,7 @@ class Camera:
                 spot_sigma_orth_um=28.0,
                 dark_level=15,
                 peak_intensity=230.0,
+                orth_sign=Camera.mock_orth_sign,
             )
             self._scanhead_cache[key] = sh
         else:
@@ -148,6 +150,7 @@ class Camera:
                 for k, v in Camera.mock_facet_offsets_um.items()
             }
             sh.rotation_deg = float(Camera.mock_rotation_deg)
+            sh.orth_sign = -1 if Camera.mock_orth_sign < 0 else 1
         return sh
 
     @classmethod

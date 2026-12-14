@@ -6,7 +6,7 @@
 <meta name="author" content="Rik Starmans and contributors">
 <meta name="keywords"
       content="laser, controller, hexastorm, 3D printing, CNC">
-<meta name="theme-color" content="#212529">
+<meta name="theme-color" content="#0f1216">
 <title>Hexastorm</title>
 <!-- end required tags -->
 <!-- Bootstrap CSS -->
@@ -20,4 +20,445 @@
 <!-- Fav icon; hexastorm logo -->
 <link rel="icon" type="image/webp" href="/static/favicon.webp">
 <link rel="apple-touch-icon" href="/static/favicon.webp">
-<style>[x-cloak] { display: none !important; }</style>
+<style>
+  :root {
+    --hx-bg: #0f1216;
+    --hx-surface: #161b22;
+    --hx-surface-2: #1c222b;
+    --hx-inset: #0d1117;
+    --hx-border: rgba(255, 255, 255, 0.08);
+    --hx-border-strong: rgba(255, 255, 255, 0.15);
+    --hx-text: #e6edf3;
+    --hx-text-muted: #8b949e;
+    --hx-x: #f85149;
+    --hx-y: #3fb950;
+    --hx-z: #38bdf8;
+    --hx-amber: #f59e0b;
+  }
+
+  [x-cloak] { display: none !important; }
+
+  body {
+    background-color: var(--hx-bg) !important;
+    color: var(--hx-text);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Cohesive Dark Instrument Surfaces */
+  .hx-navbar {
+    background-color: var(--hx-surface);
+    border-bottom: 1px solid var(--hx-border);
+  }
+
+  .card {
+    background-color: var(--hx-surface) !important;
+    border: 1px solid var(--hx-border) !important;
+    border-radius: 0.75rem;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22);
+  }
+
+  .card-header {
+    background-color: rgba(255, 255, 255, 0.015) !important;
+    border-bottom: 1px solid var(--hx-border) !important;
+    padding: 0.7rem 1rem;
+  }
+
+  .hx-card-title {
+    font-size: 0.76rem;
+    font-weight: 600;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+    color: var(--hx-text-muted);
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+  }
+
+  .modal-content {
+    background-color: var(--hx-surface) !important;
+    border: 1px solid var(--hx-border-strong) !important;
+    border-radius: 0.85rem;
+  }
+
+  .modal-header, .modal-footer {
+    border-color: var(--hx-border) !important;
+  }
+
+  .border-secondary {
+    border-color: var(--hx-border) !important;
+  }
+
+  /* Form controls, tabs & accordions (Settings, Camera, Modals) */
+  .form-control, .form-select {
+    background-color: var(--hx-inset) !important;
+    border-color: var(--hx-border-strong) !important;
+    color: var(--hx-text) !important;
+  }
+  .form-control:focus, .form-select:focus {
+    background-color: var(--hx-inset) !important;
+    border-color: rgba(56, 189, 248, 0.65) !important;
+    box-shadow: 0 0 0 0.2rem rgba(56, 189, 248, 0.16) !important;
+  }
+  .form-control:disabled, .form-select:disabled {
+    opacity: 0.55;
+  }
+  .input-group-text {
+    background-color: var(--hx-surface-2) !important;
+    border-color: var(--hx-border-strong) !important;
+    color: var(--hx-text-muted);
+  }
+  .nav-tabs {
+    border-bottom-color: var(--hx-border) !important;
+  }
+  .nav-tabs .nav-link {
+    color: var(--hx-text-muted) !important;
+    border-radius: 0.5rem 0.5rem 0 0;
+  }
+  .nav-tabs .nav-link:hover {
+    border-color: var(--hx-border) var(--hx-border) transparent !important;
+    color: var(--hx-text) !important;
+  }
+  .nav-tabs .nav-link.active {
+    background-color: var(--hx-surface) !important;
+    border-color: var(--hx-border-strong) var(--hx-border-strong) var(--hx-surface) !important;
+    color: var(--hx-z) !important;
+    font-weight: 600;
+  }
+  .accordion-item {
+    background-color: var(--hx-inset) !important;
+    border-color: var(--hx-border) !important;
+  }
+  .accordion-button {
+    background-color: var(--hx-surface-2) !important;
+    color: var(--hx-text) !important;
+    box-shadow: none !important;
+  }
+  .accordion-button:not(.collapsed) {
+    background-color: var(--hx-surface-2) !important;
+    color: #ffffff !important;
+  }
+
+  /* Subtle scrollbars */
+  .hx-file-list, .modal-body, #cameraPanel [x-ref="camViewport"] {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+  }
+
+  /* Smooth GPU-composited hexagon logo */
+  .hx-logo-svg {
+    display: block;
+    flex-shrink: 0;
+    transform-origin: center;
+    will-change: transform;
+  }
+  .hx-logo-spin {
+    animation: hx-spin 24s linear infinite;
+  }
+
+  /* Subtle neutral toolbar / action buttons */
+  .hx-btn-ghost {
+    background-color: var(--hx-surface-2);
+    border: 1px solid var(--hx-border);
+    color: var(--hx-text);
+    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  }
+  .hx-btn-ghost:hover, .hx-btn-ghost:focus-visible {
+    background-color: #252d38;
+    border-color: var(--hx-border-strong);
+    color: #ffffff;
+  }
+
+  .hx-btn-icon {
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--hx-text-muted);
+    border-radius: 0.45rem;
+    padding: 0.2rem 0.45rem;
+    font-size: 0.78rem;
+    line-height: 1.2;
+    transition: all 0.15s ease;
+  }
+  .hx-btn-icon:hover {
+    background-color: rgba(255, 255, 255, 0.07);
+    border-color: var(--hx-border);
+    color: var(--hx-text);
+  }
+
+  /* Status Pill */
+  .hx-status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    padding: 0.22rem 0.65rem;
+    border-radius: 999px;
+    font-size: 0.74rem;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    background-color: var(--hx-inset);
+    border: 1px solid var(--hx-border);
+    color: var(--hx-text-muted);
+  }
+  .hx-dot {
+    width: 0.48rem;
+    height: 0.48rem;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .hx-dot-online { background-color: var(--hx-y); box-shadow: 0 0 8px rgba(63, 185, 80, 0.7); }
+  .hx-dot-warn { background-color: var(--hx-amber); box-shadow: 0 0 8px rgba(245, 158, 11, 0.65); }
+  .hx-dot-danger { background-color: var(--hx-x); box-shadow: 0 0 8px rgba(248, 81, 73, 0.8); }
+  .hx-dot-info { background-color: var(--hx-z); box-shadow: 0 0 8px rgba(56, 189, 248, 0.75); }
+
+  /* DRO Axis Cards */
+  .hx-dro-card {
+    background-color: var(--hx-inset);
+    border: 1px solid var(--hx-border);
+    border-radius: 0.65rem;
+    padding: 0.75rem 0.9rem;
+    position: relative;
+    overflow: hidden;
+    transition: border-color 0.15s ease;
+  }
+  .hx-dro-card:hover {
+    border-color: var(--hx-border-strong);
+  }
+  .hx-dro-card::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 3px;
+    background-color: var(--axis-color, var(--hx-border-strong));
+  }
+  .hx-axis-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 1.55rem;
+    height: 1.55rem;
+    border-radius: 0.4rem;
+    font-size: 0.8rem;
+    font-weight: 700;
+    background-color: color-mix(in srgb, var(--axis-color) 16%, transparent);
+    color: var(--axis-color);
+    border: 1px solid color-mix(in srgb, var(--axis-color) 32%, transparent);
+  }
+  .hx-cam-axis-btn {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 0.45rem;
+    padding: 0.2rem 0.4rem;
+    cursor: pointer;
+    transition: background-color 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+  }
+  .hx-cam-axis-btn:hover {
+    background-color: rgba(255, 255, 255, 0.05);
+    border-color: var(--hx-border);
+  }
+  .hx-cam-axis-btn.is-disabled {
+    opacity: 0.42;
+  }
+  .hx-cam-axis-btn.is-disabled:hover {
+    opacity: 0.72;
+  }
+  .hx-cam-axis-btn.is-disabled .hx-axis-badge {
+    --axis-color: var(--hx-text-muted) !important;
+  }
+  .hx-dro-wpos {
+    font-size: 1.8rem;
+    font-weight: 600;
+    line-height: 1.1;
+    letter-spacing: -0.02em;
+    color: #f0f6fc;
+    font-variant-numeric: tabular-nums;
+  }
+  .hx-dro-unit {
+    font-size: 0.78rem;
+    font-weight: 500;
+    color: var(--hx-text-muted);
+    margin-left: 0.25rem;
+  }
+  .hx-dro-mpos {
+    font-size: 0.76rem;
+    color: var(--hx-text-muted);
+    font-variant-numeric: tabular-nums;
+    border-top: 1px solid rgba(255, 255, 255, 0.05);
+    margin-top: 0.5rem;
+    padding-top: 0.4rem;
+  }
+
+  /* Jog Pad Buttons */
+  .hx-jog-btn {
+    width: 3.35rem;
+    height: 3.35rem;
+    background-color: var(--hx-surface-2);
+    border: 1px solid var(--hx-border);
+    color: var(--hx-text);
+    border-radius: 0.6rem;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: background-color 0.12s ease, border-color 0.12s ease, transform 0.08s ease;
+  }
+  .hx-jog-btn:hover {
+    background-color: #27303d;
+    border-color: var(--hx-border-strong);
+    color: #ffffff;
+  }
+  .hx-jog-btn:active {
+    transform: scale(0.95);
+    background-color: #2f3a4a;
+  }
+  .hx-jog-home {
+    background-color: var(--hx-inset);
+    border: 1px solid var(--hx-border);
+    color: var(--hx-text-muted);
+    flex-direction: column;
+    gap: 0.05rem;
+    line-height: 1;
+  }
+  .hx-jog-home:hover {
+    background-color: rgba(56, 189, 248, 0.12);
+    border-color: rgba(56, 189, 248, 0.4);
+    color: var(--hx-z);
+  }
+
+  /* Segmented Step Control */
+  .hx-segmented {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 0.25rem;
+    background-color: var(--hx-inset);
+    border: 1px solid var(--hx-border);
+    border-radius: 0.55rem;
+    padding: 0.22rem;
+  }
+  .hx-segmented .btn {
+    border: 0;
+    border-radius: 0.4rem;
+    font-size: 0.8rem;
+    font-weight: 600;
+    padding: 0.32rem 0.25rem;
+    color: var(--hx-text-muted);
+    background: transparent;
+    transition: all 0.15s ease;
+  }
+  .hx-segmented .btn:hover {
+    color: var(--hx-text);
+    background-color: rgba(255, 255, 255, 0.04);
+  }
+  .hx-segmented .btn.active {
+    background-color: var(--hx-surface-2);
+    color: #ffffff;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35), inset 0 0 0 1px var(--hx-border-strong);
+  }
+
+  /* Peripheral Toggle Tiles */
+  .hx-tile {
+    background-color: var(--hx-inset);
+    border: 1px solid var(--hx-border);
+    border-radius: 0.65rem;
+    padding: 0.9rem 0.75rem;
+    color: var(--hx-text);
+    transition: all 0.16s ease;
+    position: relative;
+    text-align: center;
+  }
+  .hx-tile:hover {
+    background-color: var(--hx-surface-2);
+    border-color: var(--hx-border-strong);
+  }
+  .hx-tile-danger {
+    background-color: rgba(248, 81, 73, 0.14);
+    border-color: rgba(248, 81, 73, 0.55);
+    color: #ffb4ae;
+    box-shadow: 0 0 18px rgba(248, 81, 73, 0.14);
+  }
+  .hx-tile-danger:hover {
+    background-color: rgba(248, 81, 73, 0.2);
+    border-color: rgba(248, 81, 73, 0.75);
+    color: #ffffff;
+  }
+  .hx-tile-success {
+    background-color: rgba(63, 185, 80, 0.14);
+    border-color: rgba(63, 185, 80, 0.55);
+    color: #9be9a8;
+    box-shadow: 0 0 18px rgba(63, 185, 80, 0.14);
+  }
+  .hx-tile-success:hover {
+    background-color: rgba(63, 185, 80, 0.2);
+    border-color: rgba(63, 185, 80, 0.75);
+    color: #ffffff;
+  }
+
+  /* Slider rows */
+  .hx-slider-box {
+    background-color: var(--hx-inset);
+    border: 1px solid var(--hx-border);
+    border-radius: 0.6rem;
+    padding: 0.6rem 0.8rem 0.5rem;
+  }
+  .hx-range {
+    height: 1.1rem;
+  }
+  .hx-range::-webkit-slider-runnable-track {
+    height: 0.35rem;
+    border-radius: 999px;
+    background-color: #262e39;
+  }
+  .hx-range::-moz-range-track {
+    height: 0.35rem;
+    border-radius: 999px;
+    background-color: #262e39;
+  }
+  .hx-range::-webkit-slider-thumb {
+    width: 0.95rem;
+    height: 0.95rem;
+    margin-top: -0.3rem;
+    background-color: var(--range-color, #38bdf8);
+    border: 2px solid var(--hx-inset);
+    box-shadow: 0 0 0 1px rgba(255,255,255,0.2);
+  }
+  .hx-range::-moz-range-thumb {
+    width: 0.95rem;
+    height: 0.95rem;
+    background-color: var(--range-color, #38bdf8);
+    border: 2px solid var(--hx-inset);
+  }
+
+  /* File list in Print Job card */
+  .hx-file-list {
+    background-color: var(--hx-inset);
+    border: 1px solid var(--hx-border);
+    border-radius: 0.6rem;
+    max-height: 185px;
+    overflow-y: auto;
+  }
+  .hx-file-row {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.45rem 0.65rem;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.045);
+    font-size: 0.82rem;
+    transition: background-color 0.12s ease;
+  }
+  .hx-file-row:last-child { border-bottom: 0; }
+  .hx-file-row:hover { background-color: rgba(255, 255, 255, 0.04); }
+
+  /* Shared Animations */
+  .spin-animation {
+    animation: hx-spin 1.2s linear infinite;
+    display: inline-block;
+    transform-origin: center;
+  }
+  @keyframes hx-spin { 100% { transform: rotate(360deg); } }
+
+  .hx-divider-v {
+    width: 1px;
+    height: 1.4rem;
+    background-color: var(--hx-border-strong);
+    margin: 0 0.15rem;
+  }
+</style>

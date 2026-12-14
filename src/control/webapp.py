@@ -91,6 +91,32 @@ def pass_to_sha(password):
     return binascii.hexlify(h.digest()).decode()
 
 
+def _get_camera_position_axes():
+    """Return active axis mask [x, y, z] for camera moves (default: X & Z active)."""
+    raw = CONFIG.get("calibration", {}).get("camera_position_axes")
+    if isinstance(raw, list) and len(raw) >= 3:
+        return [bool(raw[0]), bool(raw[1]), bool(raw[2])]
+    return [True, False, True]
+
+
+def _get_normalized_tools() -> dict:
+    """Return validated tools configuration including active tool and 3-axis laser offset."""
+    tools_cfg = CONFIG.get("tools", {})
+    active = tools_cfg.get("active", "laser")
+    if active not in ("laser", "spindle"):
+        active = "laser"
+    laser_cfg = tools_cfg.get("laser", {})
+    return {
+        "active": active,
+        "linked": bool(tools_cfg.get("linked", True)),
+        "laser": {
+            "offset_x": float(laser_cfg.get("offset_x", 0.0)),
+            "offset_y": float(laser_cfg.get("offset_y", 0.0)),
+            "offset_z": float(laser_cfg.get("offset_z", 0.0)),
+        },
+    }
+
+
 class DeviceState:
     """Aggregates the total state of the machine for the UI."""
 
@@ -118,17 +144,30 @@ class DeviceState:
             files = []
 
         calib_dict = dict(CONFIG["calibration"])
+        calib_dict.setdefault(
+            "camera_frame",
+            {
+                "rotation_deg": 0.0,
+                "orth_sign": 1,
+                "measured_scale_um_px": None,
+                "orthogonality_deg": None,
+                "calibrated": False,
+            },
+        )
+        calib_dict["camera_position_axes"] = _get_camera_position_axes()
         calib_dict["bounds_active"] = is_bounds_active()
         calib_dict["preview_facet"] = get_preview_facet()
         calib_dict["task"] = get_calibration_status()
 
         dct = {
             "files": files,
+            "asset_version": constants.get_asset_version(),
             "wifi": {
                 "connected": bootlib.is_connected(),
                 "ssid": CONFIG["wifi_login"]["ssid"],
                 "password": CONFIG["wifi_login"]["password"],
             },
+            "tools": _get_normalized_tools(),
             "calibration": calib_dict,
         }
         self._data.update(dct)
@@ -365,16 +404,22 @@ async def reset(req, session):
 @app.post("/gotopoint")
 @with_session
 async def api_gotopoint(request, session):
-    data = request.json
+    data = request.json or {}
 
     position = [float(x) for x in data.get("position", [0, 0, 0])]
     absolute = data["absolute"]
     workspace = data["workspace"]
+    tool = data.get("tool")
+    if tool is not None and tool not in ("laser", "spindle"):
+        return {"error": "Invalid tool; expected 'laser' or 'spindle'"}, 400
+    target_position = laserhead.resolve_tool_position(
+        position, absolute=absolute, workspace=workspace, tool=tool
+    )
     state = laserhead.enable_steppers
     laserhead.enable_steppers = True
     try:
         await laserhead.gotopoint(
-            position=position, absolute=absolute, workspace=workspace
+            position=target_position, absolute=absolute, workspace=workspace
         )
     except ValueError as ve:
         if state is False:
@@ -406,10 +451,65 @@ async def api_reset(request, session):
 @app.post("/setworkspacezero")
 @with_session
 async def setworkspacezero(request, session):
-    data = request.json
+    data = request.json or {}
     axes = data["axes"]
+    tool = data.get("tool")
+    if tool is not None and tool not in ("laser", "spindle"):
+        return {"error": "Invalid tool; expected 'laser' or 'spindle'"}, 400
+    linked = data.get("linked")
+    if linked is not None and not isinstance(linked, bool):
+        return {"error": "Invalid 'linked' flag; expected boolean"}, 400
 
-    await laserhead.set_workspace_zero(axes=axes)
+    await laserhead.set_workspace_zero(axes=axes, tool=tool, linked=linked)
+    devicestate.update()
+    await laserhead.notify_listeners()
+    return devicestate.data
+
+
+@app.post("/api/tools/linked")
+@with_session
+async def set_tools_linked(request, session):
+    """Set whether Laser and Spindle work zeroes stay linked when zeroing."""
+    data = request.json or {}
+    linked = data.get("linked")
+    if not isinstance(linked, bool):
+        return {"error": "Invalid 'linked' flag; expected boolean"}, 400
+
+    tools_cfg = CONFIG.setdefault("tools", {})
+    tools_cfg["linked"] = linked
+    update_config()
+    devicestate.update()
+    await laserhead.notify_listeners()
+    return devicestate.data
+
+
+@app.post("/api/tools/active")
+@with_session
+async def set_active_tool(request, session):
+    """Switch active workspace tool between 'laser' and 'spindle'."""
+    data = request.json or {}
+    tool = data.get("tool")
+    if tool not in ("laser", "spindle"):
+        return {"error": "Invalid tool; expected 'laser' or 'spindle'"}, 400
+
+    tools_cfg = CONFIG.setdefault("tools", {})
+    tools_cfg["active"] = tool
+    update_config()
+    devicestate.update()
+    await laserhead.notify_listeners()
+    return devicestate.data
+
+
+@app.post("/api/tools/teach_laser_offset")
+@with_session
+async def teach_laser_offset_endpoint(request, session):
+    """Measure and store laser X/Y/Z tool offsets from current Laser MPOS relative to Spindle Zero."""
+    if laserhead.state.get("printing"):
+        return {"error": "Busy printing"}, 409
+
+    laserhead.teach_laser_offset()
+    devicestate.update()
+    await laserhead.notify_listeners()
     return devicestate.data
 
 
@@ -937,7 +1037,7 @@ async def get_settings(request, session):
     return {
         "wifi_login": CONFIG["wifi_login"],
         "motors": CONFIG["motors"],
-        "tools": CONFIG["tools"],
+        "tools": _get_normalized_tools(),
         "defaultprint": CONFIG["defaultprint"],
         "calibration": CONFIG["calibration"],
     }
@@ -949,15 +1049,44 @@ async def save_settings(request, session):
     """
     Receives modified settings from the UI and commits them to config.json.
     """
-    data = request.json
+    data = request.json or {}
 
-    for key in ("wifi_login", "motors", "tools", "defaultprint", "calibration"):
+    for key in ("wifi_login", "motors", "defaultprint", "calibration"):
         if key in data:
             CONFIG[key] = data[key]
+
+    if "tools" in data and isinstance(data["tools"], dict):
+        incoming_tools = data["tools"]
+        cur_active = CONFIG.get("tools", {}).get("active", "laser")
+        active = incoming_tools.get("active", cur_active)
+        if active not in ("laser", "spindle"):
+            active = cur_active if cur_active in ("laser", "spindle") else "laser"
+        incoming_laser = incoming_tools.get("laser", {})
+        cur_laser = CONFIG.get("tools", {}).get("laser", {})
+        cur_linked = bool(CONFIG.get("tools", {}).get("linked", True))
+        incoming_linked = incoming_tools.get("linked", cur_linked)
+        CONFIG["tools"] = {
+            "active": active,
+            "linked": incoming_linked
+            if isinstance(incoming_linked, bool)
+            else cur_linked,
+            "laser": {
+                "offset_x": float(
+                    incoming_laser.get("offset_x", cur_laser.get("offset_x", 0.0))
+                ),
+                "offset_y": float(
+                    incoming_laser.get("offset_y", cur_laser.get("offset_y", 0.0))
+                ),
+                "offset_z": float(
+                    incoming_laser.get("offset_z", cur_laser.get("offset_z", 0.0))
+                ),
+            },
+        }
 
     update_config()
     laserhead.apply_motor_settings()
     devicestate.update()
+    await laserhead.notify_listeners()
 
     logger.info("Configuration updated successfully.")
     return {"status": "success", "message": "Settings saved"}
@@ -1115,12 +1244,18 @@ async def api_camera_settings(request, session):
 @app.post("/api/calibration/save_camera_pos")
 @with_session
 async def api_save_camera_pos(request, session):
-    """Save current (or specified) machine position as camera calibration target."""
-    data = request.json
-    pos = data["position"]
-    pos = [round(float(x), 2) for x in pos[:3]]
+    """Save camera calibration target position and/or active axis mask [x, y, z]."""
+    data = request.json or {}
+    calib = CONFIG["calibration"]
+    pos = data.get("position")
+    if pos is not None:
+        calib["camera_position"] = [round(float(x), 2) for x in pos[:3]]
+    axes = data.get("axes")
+    if axes is not None:
+        calib["camera_position_axes"] = [bool(a) for a in axes[:3]]
+    else:
+        calib.setdefault("camera_position_axes", [True, False, True])
 
-    CONFIG["calibration"]["camera_position"] = pos
     update_config()
     devicestate.update()
     return devicestate.data
@@ -1129,8 +1264,14 @@ async def api_save_camera_pos(request, session):
 @app.post("/api/calibration/move_to_camera")
 @with_session
 async def api_move_to_camera(request, session):
-    """Move laser head directly to the saved camera calibration position."""
-    target = CONFIG["calibration"]["camera_position"]
+    """Move laser head to saved camera calibration position on enabled axes only."""
+    saved = CONFIG["calibration"]["camera_position"]
+    axes = _get_camera_position_axes()
+    if not any(axes):
+        return devicestate.data
+
+    current = laserhead.mpos
+    target = [float(saved[i]) if axes[i] else float(current[i]) for i in range(3)]
 
     state = laserhead.enable_steppers
     laserhead.enable_steppers = True
@@ -1347,6 +1488,8 @@ async def api_pattern_error(request, session):
     exposures_2d = max(1, int(data.get("exposures_2d", 2)))
     verify_before_2d = bool(data.get("verify_before_2d", False))
     slicer = str(data.get("slicer", "analytical"))
+    full = bool(data.get("full", False))
+    calibrate_frame = data.get("calibrate_frame", None)
     background = bool(data.get("background", False))
 
     def _run(cb):
@@ -1358,6 +1501,8 @@ async def api_pattern_error(request, session):
             exposures_2d=exposures_2d,
             verify_before_2d=verify_before_2d,
             slicer=slicer,
+            full=full,
+            calibrate_frame=calibrate_frame,
             progress_callback=cb,
         )
 

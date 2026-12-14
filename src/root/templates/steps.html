@@ -1,11 +1,14 @@
 <div x-data="{ selected: 10 }">
-    <label class="small text-muted mb-2 d-block text-center">Jog Step Size (mm)</label>
-    
-    <div class="btn-group w-100" role="group">
+    <div class="d-flex justify-content-between align-items-center mb-2">
+        <span class="text-uppercase fw-semibold" style="font-size: 0.66rem; letter-spacing: 0.07em; color: var(--hx-text-muted);">Jog Step Size</span>
+        <span class="font-monospace" style="font-size: 0.72rem; color: var(--hx-text-muted);">mm</span>
+    </div>
+
+    <div class="hx-segmented" role="group" aria-label="Jog Step Size">
         <template x-for="value in [0.1, 1, 10, 100]" :key="value">
             <button type="button"
-                    class="btn btn-sm"
-                    :class="selected === value ? 'btn-secondary' : 'btn-outline-secondary'"
+                    class="btn font-monospace"
+                    :class="selected === value ? 'active' : ''"
                     @click="selected = value; $dispatch('step-change', { step: value })"
                     x-text="value">
             </button>

@@ -1,12 +1,10 @@
 <!-- Collapsible Camera & Calibration Dashboard Panel -->
-<div class="card bg-dark border-secondary shadow-sm mb-4" id="cameraPanel" x-show="$store.machine.showCamera" x-cloak
-    x-data="cameraPanel">
+<div class="card mb-4" id="cameraPanel" x-show="$store.machine.showCamera" x-cloak x-data="cameraPanel">
 
     <!-- Card Header with Close button -->
-    <div class="card-header border-secondary d-flex justify-content-between align-items-center py-2">
-        <span class="d-flex align-items-center gap-2">
-            <i class="bi bi-camera-fill text-warning"></i>
-            <strong class="text-uppercase small" style="letter-spacing: 1px;">Camera &amp; Calibration</strong>
+    <div class="card-header d-flex justify-content-between align-items-center">
+        <span class="hx-card-title">
+            <i class="bi bi-camera-fill text-warning"></i> Camera &amp; Calibration
         </span>
         <div class="d-flex align-items-center gap-2">
             <template x-if="autoRefresh && !loading">
@@ -32,10 +30,9 @@
         <div class="row g-3">
             <!-- Left Column: Camera Live Feed & Stream Controls -->
             <div class="col-12 col-lg-8">
-                <div x-ref="camViewport"
-                    class="bg-black rounded border border-secondary p-2 position-relative"
-                    style="min-height: 340px; max-height: 480px; overflow: auto;"
-                    @mousemove="onDrag($event)" @mouseup="endDrag()" @mouseleave="endDrag()">
+                <div x-ref="camViewport" class="bg-black rounded border border-secondary p-2 position-relative"
+                    style="min-height: 340px; max-height: 480px; overflow: auto;" @mousemove="onDrag($event)"
+                    @mouseup="endDrag()" @mouseleave="endDrag()">
 
                     <!-- Hardware / Connection Error Alert -->
                     <template x-if="errorMsg">
@@ -62,16 +59,15 @@
                         <div x-ref="camStage"
                             class="position-relative rounded border border-secondary shadow-sm user-select-none"
                             :style="`width: ${Math.round(baseW * zoom)}px; height: ${Math.round(baseH * zoom)}px; margin: 0 auto; cursor: ${measureMode ? 'crosshair' : (zoom > 1 ? 'grab' : 'zoom-in')};`"
-                            @mousedown.prevent="startDrag($event)"
-                            @click="handleImageClick($event)">
+                            @mousedown.prevent="startDrag($event)" @click="handleImageClick($event)">
                             <canvas x-ref="camCanvas" class="d-block rounded"
                                 :style="`width: 100%; height: 100%; image-rendering: ${zoom > 1 ? 'pixelated' : 'auto'};`"></canvas>
                             <template x-if="measurePts.length === 2">
                                 <svg class="position-absolute top-0 start-0 w-100 h-100 pe-none" viewBox="0 0 100 100"
                                     preserveAspectRatio="none">
                                     <line :x1="measurePts[0].fx * 100" :y1="measurePts[0].fy * 100"
-                                        :x2="measurePts[1].fx * 100" :y2="measurePts[1].fy * 100"
-                                        stroke="#0dcaf0" stroke-width="0.4" stroke-dasharray="1,1" />
+                                        :x2="measurePts[1].fx * 100" :y2="measurePts[1].fy * 100" stroke="#0dcaf0"
+                                        stroke-width="0.4" stroke-dasharray="1,1" />
                                 </svg>
                             </template>
                             <template x-for="(pt, idx) in measurePts" :key="idx">
@@ -86,7 +82,7 @@
                     <template x-if="!hasImage && !errorMsg">
                         <div class="text-secondary py-5 text-center">
                             <i class="bi bi-camera fs-1 d-block mb-2 opacity-50"></i>
-                            <span class="small">Click "Capture Now" or enable "Auto (10s)" to load image</span>
+                            <span class="small">Click "Capture Now" or enable "Auto" to load image</span>
                         </div>
                     </template>
                 </div>
@@ -124,10 +120,9 @@
                         <div class="btn-group btn-group-sm" role="group" aria-label="Dark Frame">
                             <button type="button" class="btn btn-sm btn-outline-secondary py-0 px-2"
                                 :disabled="loading || darkLoading || $store.machine.calibration?.task?.running"
-                                @click="captureDark()"
-                                title="Capture 2-frame max dark reference (laser off)">
-                                <span class="spinner-border spinner-border-sm me-1" role="status"
-                                    x-show="darkLoading" style="width: 0.7rem; height: 0.7rem;"></span>
+                                @click="captureDark()" title="Capture 2-frame max dark reference (laser off)">
+                                <span class="spinner-border spinner-border-sm me-1" role="status" x-show="darkLoading"
+                                    style="width: 0.7rem; height: 0.7rem;"></span>
                                 Capture Dark
                             </button>
                             <template x-if="hasDark">
@@ -149,7 +144,8 @@
 
                         <template x-if="zoom > 1 || boost > 1 || measurePts.length > 0">
                             <button type="button" class="btn btn-sm btn-outline-secondary py-0 px-2"
-                                @click="resetView(); measurePts = []; renderProcessed();" title="Reset view &amp; markers">
+                                @click="resetView(); measurePts = []; renderProcessed();"
+                                title="Reset view &amp; markers">
                                 Reset
                             </button>
                         </template>
@@ -159,9 +155,20 @@
                         <template x-if="measurementStats()">
                             <span class="badge border"
                                 :class="measurementStats().pass ? 'bg-success bg-opacity-25 text-success border-success' : 'bg-danger bg-opacity-25 text-danger border-danger'">
-                                Δx <span x-text="measurementStats().dxUm"></span> µm |
-                                Δy <span x-text="measurementStats().dyUm"></span> µm |
-                                d = <span x-text="measurementStats().distUm"></span> µm
+                                <template x-if="measurementStats().calibrated">
+                                    <span>
+                                        Δu <span x-text="measurementStats().duUm"></span> µm |
+                                        Δv <span x-text="measurementStats().dvUm"></span> µm |
+                                        d = <span x-text="measurementStats().distUm"></span> µm
+                                    </span>
+                                </template>
+                                <template x-if="!measurementStats().calibrated">
+                                    <span>
+                                        Δx <span x-text="measurementStats().dxUm"></span> µm |
+                                        Δy <span x-text="measurementStats().dyUm"></span> µm |
+                                        d = <span x-text="measurementStats().distUm"></span> µm
+                                    </span>
+                                </template>
                             </span>
                         </template>
                         <template x-if="!measurementStats()">
@@ -222,93 +229,67 @@
                         <span class="badge bg-secondary font-monospace" style="font-size: 0.7rem;">MPos Target</span>
                     </div>
 
-                    <!-- Target Coordinates Display -->
-                    <div
-                        class="font-monospace small bg-black p-2 rounded border border-secondary mb-3 d-flex justify-content-around text-center">
-                        <div>
-                            <span class="text-secondary me-1">X:</span>
-                            <strong class="text-danger"
-                                x-text="($store.machine.calibration?.camera_position?.[0] ?? 90).toFixed(2)"></strong>
-                        </div>
-                        <div>
-                            <span class="text-secondary me-1">Y:</span>
-                            <strong class="text-success"
-                                x-text="($store.machine.calibration?.camera_position?.[1] ?? 0).toFixed(2)"></strong>
-                        </div>
-                        <div>
-                            <span class="text-secondary me-1">Z:</span>
-                            <strong class="text-info"
-                                x-text="($store.machine.calibration?.camera_position?.[2] ?? 10).toFixed(2)"></strong>
-                        </div>
+                    <!-- Target Coordinates Display (click X/Y/Z to toggle axis on move) -->
+                    <div class="font-monospace small p-2 rounded border border-secondary mb-1 d-flex justify-content-around text-center"
+                        style="background-color: var(--hx-inset); font-variant-numeric: tabular-nums;">
+                        <button type="button" class="hx-cam-axis-btn d-flex align-items-center gap-1"
+                            :class="{ 'is-disabled': !camAxisEnabled(0) }" :aria-pressed="camAxisEnabled(0)"
+                            @click="toggleCamAxis(0)"
+                            :title="camAxisEnabled(0) ? 'X active — click to ignore X on move' : 'X ignored — click to enable X'">
+                            <span class="hx-axis-badge"
+                                style="--axis-color: var(--hx-x); width: 1.25rem; height: 1.25rem; font-size: 0.68rem;">X</span>
+                            <strong :class="camAxisEnabled(0) ? 'text-light' : 'text-secondary'"
+                                x-text="camAxisEnabled(0) ? ($store.machine.calibration?.camera_position?.[0] ?? 90).toFixed(2) : '—'"></strong>
+                        </button>
+                        <button type="button" class="hx-cam-axis-btn d-flex align-items-center gap-1"
+                            :class="{ 'is-disabled': !camAxisEnabled(1) }" :aria-pressed="camAxisEnabled(1)"
+                            @click="toggleCamAxis(1)"
+                            :title="camAxisEnabled(1) ? 'Y active — click to ignore Y on move' : 'Y ignored — click to enable Y'">
+                            <span class="hx-axis-badge"
+                                style="--axis-color: var(--hx-y); width: 1.25rem; height: 1.25rem; font-size: 0.68rem;">Y</span>
+                            <strong :class="camAxisEnabled(1) ? 'text-light' : 'text-secondary'"
+                                x-text="camAxisEnabled(1) ? ($store.machine.calibration?.camera_position?.[1] ?? 0).toFixed(2) : '—'"></strong>
+                        </button>
+                        <button type="button" class="hx-cam-axis-btn d-flex align-items-center gap-1"
+                            :class="{ 'is-disabled': !camAxisEnabled(2) }" :aria-pressed="camAxisEnabled(2)"
+                            @click="toggleCamAxis(2)"
+                            :title="camAxisEnabled(2) ? 'Z active — click to ignore Z on move' : 'Z ignored — click to enable Z'">
+                            <span class="hx-axis-badge"
+                                style="--axis-color: var(--hx-z); width: 1.25rem; height: 1.25rem; font-size: 0.68rem;">Z</span>
+                            <strong :class="camAxisEnabled(2) ? 'text-light' : 'text-secondary'"
+                                x-text="camAxisEnabled(2) ? ($store.machine.calibration?.camera_position?.[2] ?? 10).toFixed(2) : '—'"></strong>
+                        </button>
+                    </div>
+                    <div class="text-secondary text-center mb-3" style="font-size: 0.68rem;">
+                        Click X / Y / Z to include or ignore axis on move
                     </div>
 
                     <!-- Action Buttons -->
                     <div class="d-flex flex-column gap-2">
                         <button type="button"
                             class="btn btn-sm btn-outline-warning w-100 py-2 d-flex align-items-center justify-content-center gap-2"
+                            :disabled="!camAxisEnabled(0) && !camAxisEnabled(1) && !camAxisEnabled(2)"
                             @click="api.moveToCamera()"
-                            title="Move laser head directly above camera sensor in machine coordinates">
+                            title="Move laser head directly above camera sensor in machine coordinates (enabled axes only)">
                             <i class="bi bi-box-arrow-in-down-right"></i>
                             <span>Go to Camera Position</span>
                         </button>
 
                         <button type="button"
                             class="btn btn-sm btn-outline-light w-100 py-2 d-flex align-items-center justify-content-center gap-2"
-                            @click="api.saveCameraPos($store.machine.mpos)"
-                            title="Save current machine position (MPos) as the calibration camera location">
+                            @click="saveCurrentCamPos()"
+                            title="Save current machine position (MPos) for enabled axes as the calibration camera target">
                             <i class="bi bi-bookmark-check-fill text-success"></i>
                             <span>Set Current MPos as Target</span>
                         </button>
                     </div>
                 </div>
 
-                <!-- Laser Exposure Control (in ms) -->
-                <div class="bg-black bg-opacity-25 rounded border border-secondary p-3 mb-3">
-                    <div class="d-flex justify-content-between align-items-center mb-1">
-                        <span class="fw-bold small text-light">
-                            <i class="bi bi-stopwatch text-warning me-1"></i> Exposure Time (Shutter)
-                        </span>
-                        <span class="badge bg-dark border border-secondary text-warning font-monospace"
-                            x-text="($store.machine.calibration?.camera_exposure_ms ?? 200) + ' ms'">
-                        </span>
-                    </div>
-
-                    <!-- Number Input in ms -->
-                    <div class="input-group input-group-sm mt-2 mb-2">
-                        <span class="input-group-text bg-dark text-warning border-secondary"><i
-                                class="bi bi-stopwatch"></i></span>
-                        <input type="number" class="form-control bg-dark text-light border-secondary font-monospace"
-                            min="1" max="2000" step="5" :value="$store.machine.calibration?.camera_exposure_ms ?? 200"
-                            @change="api.setCameraExposure($event.target.value); refresh();" placeholder="200">
-                        <span class="input-group-text bg-dark text-secondary border-secondary">ms</span>
-                    </div>
-
-                    <!-- Quick Preset Buttons -->
-                    <div class="btn-group w-100" role="group" aria-label="Exposure Presets">
-                        <button type="button" class="btn btn-sm btn-outline-secondary py-1"
-                            :class="($store.machine.calibration?.camera_exposure_ms === 5) ? 'active btn-secondary' : ''"
-                            @click="api.setCameraExposure(5); refresh();" title="5 ms (1 facet sweep)">5ms</button>
-                        <button type="button" class="btn btn-sm btn-outline-secondary py-1"
-                            :class="($store.machine.calibration?.camera_exposure_ms === 50) ? 'active btn-secondary' : ''"
-                            @click="api.setCameraExposure(50); refresh();" title="50 ms (10 facet sweeps)">50ms</button>
-                        <button type="button" class="btn btn-sm btn-outline-secondary py-1"
-                            :class="($store.machine.calibration?.camera_exposure_ms === 200) ? 'active btn-secondary' : ''"
-                            @click="api.setCameraExposure(200); refresh();"
-                            title="200 ms (40 facet sweeps)">200ms</button>
-                        <button type="button" class="btn btn-sm btn-outline-secondary py-1"
-                            :class="($store.machine.calibration?.camera_exposure_ms === 1000) ? 'active btn-secondary' : ''"
-                            @click="api.setCameraExposure(1000); refresh();" title="1000 ms (1 second)">1s</button>
-                    </div>
-                    <div class="text-secondary mt-1 text-center" style="font-size: 0.72rem;">
-                        Manual laser integration time (AEC, AGC, AWB off).
-                    </div>
-                </div>
-
-                <!-- Scan Visibility & Optical Calibration Card -->
-                <div class="bg-black bg-opacity-25 rounded border border-secondary p-3 mb-3"
-                    x-data="{
+                <!-- Calibration Card (Single-Button Calibrate + Collapsible Developer Tools) -->
+                <div class="bg-black bg-opacity-25 rounded border border-secondary p-3 mb-3" x-data="{
                         scanning: false,
                         calibrating: false,
+                        showDevTools: false,
                         pendingTask: null,
                         useVectorCore: false,
                         previewFacet: 'all',
@@ -459,7 +440,7 @@
                             }
                         },
 
-                        async runVerifyCalibration(calibrateFirst = true) {
+                        async runVerifyCalibration(calibrateFirst = true, full = false) {
                             if (this.isBusyTask) return;
                             this.calibrating = true;
                             this.scanError = null;
@@ -476,7 +457,7 @@
                                     });
                                 }
                                 const slicerName = this.useVectorCore ? 'vector_core' : 'analytical';
-                                const res = await api.runPatternError(6, calibrateFirst, true, slicerName);
+                                const res = await api.runPatternError(6, calibrateFirst, true, slicerName, full);
                                 if (res.status === 'started') {
                                     this.pendingTask = 'pattern_error';
                                     if ($store.machine.calibration && res.calibration_status) {
@@ -495,6 +476,10 @@
                             }
                         },
 
+                        runFullCalibration() {
+                            return this.runVerifyCalibration(true, true);
+                        },
+
                         async cancelTask() {
                             try {
                                 await api.cancelCalibration();
@@ -502,8 +487,7 @@
                                 this.scanError = err.message || 'Cancel failed';
                             }
                         }
-                    }"
-                    x-init='if ($store.machine.calibration?.task?.running) startStatusPoll();
+                    }" x-init='if ($store.machine.calibration?.task?.running) startStatusPoll();
                     $watch("$store.machine.calibration?.task?.state", (state, prev) => {
                         if ((prev === "running" || pendingTask) && state && state !== "running") {
                             stopStatusPoll();
@@ -524,141 +508,269 @@
                             }
                         }
                     })'>
-                    <div class="d-flex justify-content-between align-items-center mb-2">
+                    <div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-1">
                         <span class="fw-bold small text-light">
-                            <i class="bi bi-arrows-expand text-info me-1"></i> Scan Visibility &amp; Calibration
+                            <i class="bi bi-bullseye text-success me-1"></i> Calibration
                         </span>
-                        <template x-if="$store.machine.calibration?.visible_pixels">
-                            <span class="badge bg-info text-dark font-monospace" style="font-size: 0.7rem;"
-                                x-text="'px ' + $store.machine.calibration.visible_pixels[0] + '..' + $store.machine.calibration.visible_pixels[1]">
-                            </span>
+                        <template x-if="activeReport?.passed || ($store.machine.calibration?.camera_frame?.calibrated && !activeReport)">
+                            <span class="badge bg-success font-monospace" style="font-size: 0.7rem;">Calibrated</span>
                         </template>
-                        <template x-if="!$store.machine.calibration?.visible_pixels">
+                        <template x-if="activeReport && !activeReport.passed">
+                            <span class="badge bg-danger font-monospace" style="font-size: 0.7rem;">Needs Attention</span>
+                        </template>
+                        <template x-if="!activeReport && !$store.machine.calibration?.camera_frame?.calibrated">
                             <span class="badge bg-secondary font-monospace" style="font-size: 0.7rem;">Uncalibrated</span>
                         </template>
                     </div>
 
                     <!-- Status / Result Message -->
                     <template x-if="scanResult">
-                        <div class="alert alert-success py-1 px-2 small mb-2 text-center font-monospace" style="font-size: 0.76rem;" x-text="scanResult"></div>
+                        <div class="alert alert-success py-1 px-2 small mb-2 text-center font-monospace"
+                            style="font-size: 0.76rem;" x-text="scanResult"></div>
                     </template>
                     <template x-if="scanError">
-                        <div class="alert alert-danger py-1 px-2 small mb-2 text-center font-monospace" style="font-size: 0.76rem;" x-text="scanError"></div>
+                        <div class="alert alert-danger py-1 px-2 small mb-2 text-center font-monospace"
+                            style="font-size: 0.76rem;" x-text="scanError"></div>
                     </template>
 
                     <!-- Live SSE Progress, Timing Telemetry & Cancel Button -->
                     <template x-if="isBusyTask">
                         <div class="mb-2">
                             <div class="progress mb-1" style="height: 8px;">
-                                <div class="progress-bar progress-bar-striped progress-bar-animated bg-info" role="progressbar"
-                                    :style="'width: ' + progressPct + '%'"></div>
+                                <div class="progress-bar progress-bar-striped progress-bar-animated bg-info"
+                                    role="progressbar" :style="'width: ' + progressPct + '%'"></div>
                             </div>
-                            <div class="d-flex justify-content-between align-items-center gap-2 font-monospace text-info" style="font-size: 0.7rem;">
-                                <span class="text-truncate" x-text="(calibTask.progress_pct || 0) + '% · ' + (calibTask.message || 'Running...')"></span>
-                                <button type="button" class="btn btn-outline-danger btn-sm py-0 px-2" style="font-size: 0.68rem;"
-                                    @click="cancelTask()" title="Cancel active calibration">Cancel</button>
+                            <div class="d-flex justify-content-between align-items-center gap-2 font-monospace text-info"
+                                style="font-size: 0.7rem;">
+                                <span class="text-truncate"
+                                    x-text="(calibTask.progress_pct || 0) + '% · ' + (calibTask.message || 'Running...')"></span>
+                                <button type="button" class="btn btn-outline-danger btn-sm py-0 px-2"
+                                    style="font-size: 0.68rem;" @click="cancelTask()"
+                                    title="Cancel active calibration">Cancel</button>
                             </div>
                         </div>
                     </template>
 
-                    <!-- Action Buttons -->
-                    <div class="d-flex gap-2 mb-2">
-                        <button type="button" class="btn btn-sm btn-outline-info flex-grow-1 py-2 d-flex align-items-center justify-content-center gap-1"
-                            :disabled="isBusyTask" @click="runScan()"
-                            title="Run fast scanline visibility test (SVGA 800x600 grayscale with dark-frame subtraction)">
-                            <span class="spinner-border spinner-border-sm me-1" role="status" x-show="scanning || (calibTask.running && calibTask.task === 'scan_visibility')"></span>
-                            <i class="bi bi-search" x-show="!(scanning || (calibTask.running && calibTask.task === 'scan_visibility'))"></i>
-                            <span x-text="(scanning || (calibTask.running && calibTask.task === 'scan_visibility')) ? 'Scanning...' : 'Scan Visibility'"></span>
-                        </button>
-
-                        <div class="input-group input-group-sm" style="width: auto;">
-                            <button type="button" class="btn btn-sm py-2 d-flex align-items-center justify-content-center gap-1"
-                                :class="$store.machine.calibration?.bounds_active ? 'btn-warning' : 'btn-outline-warning'"
-                                @click="toggleBounds()"
-                                title="Project 6 calibration dots within visible sensor bounds">
-                                <i class="bi" :class="$store.machine.calibration?.bounds_active ? 'bi-eye-slash-fill' : 'bi-eye-fill'"></i>
-                                <span x-text="$store.machine.calibration?.bounds_active ? 'Hide Dots' : 'Preview Dots'"></span>
-                            </button>
-                            <select class="form-select form-select-sm bg-dark text-light border-secondary font-monospace"
-                                style="min-width: 5.25rem; width: auto;" x-model="previewFacet" @change="changePreviewFacet()"
-                                title="Select facet for Preview Dots (All or F1..F4)">
-                                <option value="all">All</option>
-                                <option value="0">F1</option>
-                                <option value="1">F2</option>
-                                <option value="2">F3</option>
-                                <option value="3">F4</option>
-                            </select>
-                        </div>
-                    </div>
-
-                    <!-- Calibrate & Verify Button + Optional C Vector Core Slicer Switch -->
-                    <div class="d-flex align-items-center justify-content-between mb-2 px-1">
-                        <div class="form-check form-switch mb-0">
-                            <input class="form-check-input" type="checkbox" role="switch" id="vectorCoreSlicerSwitch" x-model="useVectorCore">
-                            <label class="form-check-label text-secondary font-monospace" for="vectorCoreSlicerSwitch" style="font-size: 0.7rem;"
-                                title="Route calibration circles through C99 _vector_core slicer instead of analytical slicer">
-                                Use C _vector_core slicer
-                            </label>
-                        </div>
-                    </div>
-                    <button type="button" class="btn btn-sm btn-outline-success w-100 py-2 d-flex align-items-center justify-content-center gap-1"
-                        :disabled="isBusyTask" @click="runVerifyCalibration()"
-                        title="Measure 2D facet offsets (Scan & Orthogonal), apply corrections, and verify residual error <= 30 um">
-                        <span class="spinner-border spinner-border-sm me-1" role="status" x-show="calibrating || (calibTask.running && calibTask.task === 'pattern_error')"></span>
-                        <i class="bi bi-bullseye" x-show="!(calibrating || (calibTask.running && calibTask.task === 'pattern_error'))"></i>
-                        <span x-text="(calibrating || (calibTask.running && calibTask.task === 'pattern_error')) ? 'Calibrating (' + (calibTask.progress_pct || 0) + '%)...' : 'Calibrate & Verify (2D)'"></span>
+                    <!-- Primary Action: Single-Button Full Calibration -->
+                    <button type="button"
+                        class="btn btn-sm btn-success w-100 py-2 d-flex align-items-center justify-content-center gap-2 fw-semibold"
+                        :disabled="isBusyTask" @click="runFullCalibration()"
+                        title="Run full calibration from scratch: scan visibility, measure camera coordinate frame (+0.20 mm X probe), calibrate facets, and verify in 2D">
+                        <span class="spinner-border spinner-border-sm" role="status"
+                            x-show="calibrating || (calibTask.running && calibTask.task === 'pattern_error')"></span>
+                        <i class="bi bi-bullseye"
+                            x-show="!(calibrating || (calibTask.running && calibTask.task === 'pattern_error'))"></i>
+                        <span
+                            x-text="(calibrating || (calibTask.running && calibTask.task === 'pattern_error')) ? 'Calibrating (' + (calibTask.progress_pct || 0) + '%)...' : 'Calibrate'"></span>
                     </button>
 
-                    <!-- Verified Calibration Report Table -->
-                    <template x-if="activeReport">
-                        <div class="mt-3 pt-2 border-top border-secondary">
-                            <div class="d-flex justify-content-between align-items-center mb-1 flex-wrap gap-1">
-                                <span class="small fw-bold text-light">2D Facet Error (µm)</span>
-                                <div class="d-flex align-items-center gap-2">
-                                    <div class="form-check form-switch mb-0 d-flex align-items-center gap-1" title="Toggle facet corrections in live feed">
-                                        <input class="form-check-input mt-0" type="checkbox" role="switch" id="applyCorrSwitch"
+                    <!-- Collapsible Developer Tools Menu (collapsed by default) -->
+                    <div class="mt-2 pt-2 border-top border-secondary">
+                        <button type="button"
+                            class="btn btn-sm btn-link text-secondary text-decoration-none w-100 d-flex justify-content-between align-items-center px-0 py-0"
+                            style="font-size: 0.74rem;" @click="showDevTools = !showDevTools"
+                            :aria-expanded="showDevTools">
+                            <span><i class="bi bi-wrench-adjustable me-1"></i> Developer Tools</span>
+                            <i class="bi" :class="showDevTools ? 'bi-chevron-up' : 'bi-chevron-down'"></i>
+                        </button>
+
+                        <template x-if="showDevTools">
+                            <div class="mt-2 d-flex flex-column gap-2">
+                                <!-- Technical Status Badges -->
+                                <div class="d-flex align-items-center justify-content-between flex-wrap gap-1">
+                                    <template x-if="$store.machine.calibration?.camera_frame?.calibrated">
+                                        <span class="badge bg-dark border border-secondary text-light font-monospace"
+                                            style="font-size: 0.68rem;"
+                                            x-text="'Frame: ' + ($store.machine.calibration.camera_frame.rotation_deg ?? 0).toFixed(1) + '° · ' + (($store.machine.calibration.camera_frame.orth_sign ?? 1) < 0 ? 'Mirrored' : 'Normal')">
+                                        </span>
+                                    </template>
+                                    <template x-if="!$store.machine.calibration?.camera_frame?.calibrated">
+                                        <span class="badge bg-dark border border-secondary text-secondary font-monospace"
+                                            style="font-size: 0.68rem;">Frame: Uncalibrated</span>
+                                    </template>
+                                    <template x-if="$store.machine.calibration?.visible_pixels">
+                                        <span class="badge bg-info text-dark font-monospace" style="font-size: 0.68rem;"
+                                            x-text="'px ' + $store.machine.calibration.visible_pixels[0] + '..' + $store.machine.calibration.visible_pixels[1]">
+                                        </span>
+                                    </template>
+                                    <template x-if="!$store.machine.calibration?.visible_pixels">
+                                        <span class="badge bg-secondary font-monospace"
+                                            style="font-size: 0.68rem;">No FOV</span>
+                                    </template>
+                                </div>
+
+                                <div class="d-flex gap-2">
+                                    <button type="button"
+                                        class="btn btn-sm btn-outline-info flex-grow-1 py-1 d-flex align-items-center justify-content-center gap-1"
+                                        :disabled="isBusyTask" @click="runScan()"
+                                        title="Run standalone scanline visibility test (SVGA 800x600 grayscale)">
+                                        <span class="spinner-border spinner-border-sm me-1" role="status"
+                                            x-show="scanning || (calibTask.running && calibTask.task === 'scan_visibility')"></span>
+                                        <i class="bi bi-search"
+                                            x-show="!(scanning || (calibTask.running && calibTask.task === 'scan_visibility'))"></i>
+                                        <span
+                                            x-text="(scanning || (calibTask.running && calibTask.task === 'scan_visibility')) ? 'Scanning...' : 'Scan Visibility'"></span>
+                                    </button>
+
+                                    <div class="input-group input-group-sm" style="width: auto;">
+                                        <button type="button"
+                                            class="btn btn-sm py-1 d-flex align-items-center justify-content-center gap-1"
+                                            :class="$store.machine.calibration?.bounds_active ? 'btn-warning' : 'btn-outline-warning'"
+                                            @click="toggleBounds()"
+                                            title="Project 6 calibration dots within visible sensor bounds">
+                                            <i class="bi"
+                                                :class="$store.machine.calibration?.bounds_active ? 'bi-eye-slash-fill' : 'bi-eye-fill'"></i>
+                                            <span
+                                                x-text="$store.machine.calibration?.bounds_active ? 'Hide Dots' : 'Preview Dots'"></span>
+                                        </button>
+                                        <select
+                                            class="form-select form-select-sm bg-dark text-light border-secondary font-monospace"
+                                            style="min-width: 4.5rem; width: auto;" x-model="previewFacet"
+                                            @change="changePreviewFacet()"
+                                            title="Select facet for Preview Dots (All or F1..F4)">
+                                            <option value="all">All</option>
+                                            <option value="0">F1</option>
+                                            <option value="1">F2</option>
+                                            <option value="2">F3</option>
+                                            <option value="3">F4</option>
+                                        </select>
+                                    </div>
+                                </div>
+
+                                <div class="d-flex align-items-center justify-content-between px-1 flex-wrap gap-2">
+                                    <div class="form-check form-switch mb-0">
+                                        <input class="form-check-input" type="checkbox" role="switch"
+                                            id="vectorCoreSlicerSwitch" x-model="useVectorCore">
+                                        <label class="form-check-label text-secondary font-monospace"
+                                            for="vectorCoreSlicerSwitch" style="font-size: 0.7rem;"
+                                            title="Route calibration circles through C99 _vector_core slicer instead of analytical slicer">
+                                            Use C _vector_core slicer
+                                        </label>
+                                    </div>
+
+                                    <div class="form-check form-switch mb-0 d-flex align-items-center gap-1"
+                                        title="Toggle facet corrections in live feed">
+                                        <input class="form-check-input mt-0" type="checkbox" role="switch"
+                                            id="applyCorrSwitch"
                                             :checked="$store.machine.calibration?.apply_correction !== false"
                                             @change="saveCustomFacets($event.target.checked)">
-                                        <label class="form-check-label text-secondary font-monospace" for="applyCorrSwitch" style="font-size: 0.68rem;">Correction</label>
+                                        <label class="form-check-label text-secondary font-monospace"
+                                            for="applyCorrSwitch" style="font-size: 0.7rem;">Correction</label>
                                     </div>
-                                    <span class="badge font-monospace"
-                                        :class="activeReport.passed ? 'bg-success' : 'bg-danger'"
-                                        x-text="activeReport.passed ? 'PASSED (<= ' + activeReport.tolerance_um + ' µm)' : 'FAILED (> ' + activeReport.tolerance_um + ' µm)'">
-                                    </span>
                                 </div>
-                            </div>
-                            <div class="table-responsive">
-                                <table class="table table-dark table-sm table-bordered border-secondary mb-1 font-monospace text-center align-middle" style="font-size: 0.68rem;">
-                                    <thead>
-                                        <tr class="text-secondary">
-                                            <th>F</th>
-                                            <th>Before (S/O)</th>
-                                            <th>Correction (S/O)</th>
-                                            <th>After (S/O)</th>
-                                        </tr>
-                                    </thead>
-                                    <tbody>
-                                        <template x-for="f in activeReport.facets" :key="f.facet">
-                                            <tr>
-                                                <td class="fw-bold text-info" x-text="'F' + (f.facet + 1)"></td>
-                                                <td class="text-warning" x-text="f.before_scan_um.toFixed(1) + ' / ' + f.before_orth_um.toFixed(1)"></td>
-                                                <td class="text-info" x-text="f.corr_scan_um.toFixed(1) + ' / ' + f.corr_orth_um.toFixed(1)"></td>
-                                                <td class="fw-bold"
-                                                    :class="(Math.abs(f.after_scan_um) <= activeReport.tolerance_um && Math.abs(f.after_orth_um) <= activeReport.tolerance_um) ? 'text-success' : 'text-danger'"
-                                                    x-text="f.after_scan_um.toFixed(1) + ' / ' + f.after_orth_um.toFixed(1)">
-                                                </td>
-                                            </tr>
+
+                                <!-- Laser Exposure Control (moved into Developer Tools) -->
+                                <div class="pt-2 border-top border-secondary">
+                                    <div class="d-flex justify-content-between align-items-center mb-1">
+                                        <span class="small fw-bold text-light">
+                                            <i class="bi bi-stopwatch text-warning me-1"></i> Exposure Time (Shutter)
+                                        </span>
+                                        <span class="badge bg-dark border border-secondary text-warning font-monospace"
+                                            style="font-size: 0.68rem;"
+                                            x-text="($store.machine.calibration?.camera_exposure_ms ?? 200) + ' ms'">
+                                        </span>
+                                    </div>
+
+                                    <div class="input-group input-group-sm mt-1 mb-1">
+                                        <span class="input-group-text bg-dark text-warning border-secondary"><i
+                                                class="bi bi-stopwatch"></i></span>
+                                        <input type="number"
+                                            class="form-control bg-dark text-light border-secondary font-monospace"
+                                            min="1" max="2000" step="5"
+                                            :value="$store.machine.calibration?.camera_exposure_ms ?? 200"
+                                            @change="api.setCameraExposure($event.target.value); refresh();"
+                                            placeholder="200">
+                                        <span class="input-group-text bg-dark text-secondary border-secondary">ms</span>
+                                    </div>
+
+                                    <div class="btn-group w-100" role="group" aria-label="Exposure Presets">
+                                        <button type="button" class="btn btn-sm btn-outline-secondary py-1"
+                                            :class="($store.machine.calibration?.camera_exposure_ms === 5) ? 'active btn-secondary' : ''"
+                                            @click="api.setCameraExposure(5); refresh();"
+                                            title="5 ms (single facet sweep)">5ms</button>
+                                        <button type="button" class="btn btn-sm btn-outline-secondary py-1"
+                                            :class="($store.machine.calibration?.camera_exposure_ms === 20) ? 'active btn-secondary' : ''"
+                                            @click="api.setCameraExposure(20); refresh();"
+                                            title="20 ms (1 full polygon revolution)">20ms</button>
+                                        <button type="button" class="btn btn-sm btn-outline-secondary py-1"
+                                            :class="($store.machine.calibration?.camera_exposure_ms === 50) ? 'active btn-secondary' : ''"
+                                            @click="api.setCameraExposure(50); refresh();"
+                                            title="50 ms (minimum enforced for calibration)">50ms</button>
+                                        <button type="button" class="btn btn-sm btn-outline-secondary py-1"
+                                            :class="($store.machine.calibration?.camera_exposure_ms === 200) ? 'active btn-secondary' : ''"
+                                            @click="api.setCameraExposure(200); refresh();"
+                                            title="200 ms (OV2640 sensor max)">200ms</button>
+                                    </div>
+                                    <div class="text-secondary mt-1 text-center" style="font-size: 0.68rem;">
+                                        Live preview shutter (calibration enforces 50–200 ms).
+                                    </div>
+                                </div>
+
+                                <!-- Verified Calibration Report Table (Technical Details) -->
+                                <template x-if="activeReport">
+                                    <div class="mt-1 pt-2 border-top border-secondary">
+                                        <div class="d-flex justify-content-between align-items-center mb-1 flex-wrap gap-1">
+                                            <span class="small fw-bold text-light">2D Facet Error (µm)</span>
+                                            <span class="badge font-monospace"
+                                                :class="activeReport.passed ? 'bg-success' : 'bg-danger'"
+                                                x-text="activeReport.passed ? 'PASSED (<= ' + activeReport.tolerance_um + ' µm)' : 'FAILED (> ' + activeReport.tolerance_um + ' µm)'">
+                                            </span>
+                                        </div>
+                                        <div class="table-responsive">
+                                            <table
+                                                class="table table-dark table-sm table-bordered border-secondary mb-1 font-monospace text-center align-middle"
+                                                style="font-size: 0.68rem;">
+                                                <thead>
+                                                    <tr class="text-secondary">
+                                                        <th>F</th>
+                                                        <th>Before (S/O)</th>
+                                                        <th>Correction (S/O)</th>
+                                                        <th>After (S/O)</th>
+                                                    </tr>
+                                                </thead>
+                                                <tbody>
+                                                    <template x-for="f in activeReport.facets" :key="f.facet">
+                                                        <tr>
+                                                            <td class="fw-bold text-info" x-text="'F' + (f.facet + 1)"></td>
+                                                            <td class="text-warning"
+                                                                x-text="f.before_scan_um.toFixed(1) + ' / ' + f.before_orth_um.toFixed(1)">
+                                                            </td>
+                                                            <td class="text-info"
+                                                                x-text="f.corr_scan_um.toFixed(1) + ' / ' + f.corr_orth_um.toFixed(1)">
+                                                            </td>
+                                                            <td class="fw-bold"
+                                                                :class="(Math.abs(f.after_scan_um) <= activeReport.tolerance_um && Math.abs(f.after_orth_um) <= activeReport.tolerance_um) ? 'text-success' : 'text-danger'"
+                                                                x-text="f.after_scan_um.toFixed(1) + ' / ' + f.after_orth_um.toFixed(1)">
+                                                            </td>
+                                                        </tr>
+                                                    </template>
+                                                </tbody>
+                                            </table>
+                                        </div>
+                                        <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 text-secondary font-monospace"
+                                            style="font-size: 0.68rem;">
+                                            <span>Max Before: <strong class="text-warning"
+                                                    x-text="activeReport.max_error_before_um.toFixed(1) + ' µm'"></strong></span>
+                                            <span>Max After: <strong :class="activeReport.passed ? 'text-success' : 'text-danger'"
+                                                    x-text="activeReport.max_error_after_um.toFixed(1) + ' µm'"></strong></span>
+                                            <span>Spot: <strong class="text-light"
+                                                    x-text="(activeReport.facets[0]?.spot_size_um ?? 0).toFixed(1) + ' µm'"></strong></span>
+                                        </div>
+                                        <template x-if="activeReport.camera_frame?.calibrated">
+                                            <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 text-secondary font-monospace mt-1"
+                                                style="font-size: 0.66rem;">
+                                                <span>Frame: <strong class="text-light"
+                                                        x-text="(activeReport.camera_frame.rotation_deg ?? 0).toFixed(1) + '° (' + ((activeReport.camera_frame.orth_sign ?? 1) < 0 ? 'Mirrored' : 'Normal') + ')'"></strong></span>
+                                                <span x-show="activeReport.camera_frame.orthogonality_deg != null">Ortho: <strong
+                                                        class="text-light"
+                                                        x-text="(activeReport.camera_frame.orthogonality_deg ?? 90).toFixed(1) + '°'"></strong></span>
+                                            </div>
                                         </template>
-                                    </tbody>
-                                </table>
+                                    </div>
+                                </template>
                             </div>
-                            <div class="d-flex justify-content-between align-items-center text-secondary font-monospace" style="font-size: 0.68rem;">
-                                <span>Max Before: <strong class="text-warning" x-text="activeReport.max_error_before_um.toFixed(1) + ' µm'"></strong></span>
-                                <span>Max After: <strong :class="activeReport.passed ? 'text-success' : 'text-danger'" x-text="activeReport.max_error_after_um.toFixed(1) + ' µm'"></strong></span>
-                                <span>Spot: <strong class="text-light" x-text="(activeReport.facets[0]?.spot_size_um ?? 0).toFixed(1) + ' µm'"></strong></span>
-                            </div>
-                        </div>
-                    </template>
+                        </template>
+                    </div>
                 </div>
 
                 <!-- Helpful Alignment Tip -->

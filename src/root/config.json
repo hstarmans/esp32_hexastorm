@@ -5,7 +5,7 @@
         "exposureperline": 4,
         "lanewidth_correction": 0.4,
         "singlefacet": false,
-        "apply_laser_offset": false,
+        "apply_laser_offset": true,
         "home_before_print": false,
         "use_custom_start": false,
         "workspace_origin": [
@@ -123,9 +123,12 @@
         }
     },
     "tools": {
+        "active": "laser",
+        "linked": true,
         "laser": {
-            "offset_x": 35.0,
-            "offset_y": -12.5
+            "offset_x": 0.0,
+            "offset_y": 0.0,
+            "offset_z": 0.0
         }
     },
     "calibration": {
@@ -134,9 +137,21 @@
             0.0,
             10.0
         ],
+        "camera_position_axes": [
+            true,
+            false,
+            true
+        ],
         "camera_exposure_ms": 200,
         "alignment_laser_power": 30,
         "visible_pixels": null,
+        "camera_frame": {
+            "rotation_deg": 0.0,
+            "orth_sign": 1,
+            "measured_scale_um_px": null,
+            "orthogonality_deg": null,
+            "calibrated": false
+        },
         "facets": {},
         "last_report": null,
         "apply_correction": true

@@ -203,12 +203,9 @@ class Laserhead(ESP32Host, BaseLaserhead):
         self._save_position()
         await self.notify_listeners()
 
-    async def set_workspace_zero(self, axes=None):  # pyrefly: ignore[bad-override]
-        # 1. Allow the FPGA/hardware layer to reset its internal offsets
-        ESP32Host.set_workspace_zero(self, axes)
-
-        # 2. Update the python state tracking and save to NVS
-        self._update_workspace_zero(axes)
+    async def set_workspace_zero(self, axes=None, tool=None, linked=None):  # pyrefly: ignore[bad-override]
+        # Update workspace offsets / unlinked tool offset and persist to NVS
+        self._update_workspace_zero(axes, tool=tool, linked=linked)
         await self.notify_listeners()
 
     async def set_spindle(self, value: "int | float"):

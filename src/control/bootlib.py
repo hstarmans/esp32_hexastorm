@@ -64,7 +64,7 @@ def wrapper_esp32(res=None):
         if not constants.ESP32:
 
             def wrapper(*args, **kwargs):
-                print(f"{func.__name__} not supported")
+                logger.debug("%s not supported", func.__name__)
                 return res
 
         else:

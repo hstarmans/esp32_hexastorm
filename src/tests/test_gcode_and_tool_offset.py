@@ -261,12 +261,12 @@ def test_apply_laser_offset_print_loop_and_webapp(tmp_path, monkeypatch):
     assert moves[0][:2] == pytest.approx([0.0, 0.0])
     assert moves[-1][:2] == pytest.approx([0.0, 0.0])
 
-    # Enabled with laser offset (-10, -10) relative to spindle -> starts at WPOS (+10, +10)
+    # Enabled with laser offset (-10, -10) relative to spindle -> starts and finishes at WPOS (+10, +10)
     moves.clear()
     constants.CONFIG["defaultprint"]["apply_laser_offset"] = True
     asyncio.run(laserhead.print_loop("pcb_e1_nocor.pat"))
     assert moves[0][:2] == pytest.approx([10.0, 10.0])
-    assert moves[-1][:2] == pytest.approx([0.0, 0.0])
+    assert moves[-1][:2] == pytest.approx([10.0, 10.0])
 
     # Verify /print/control endpoint forwards/persists apply_laser_offset cleanly
     async def run_endpoint():
@@ -299,3 +299,289 @@ def test_apply_laser_offset_print_loop_and_webapp(tmp_path, monkeypatch):
         assert constants.CONFIG["defaultprint"]["apply_laser_offset"] is True
 
     asyncio.run(run_endpoint())
+
+
+def test_laser_only_zero_and_print_loop_avoids_soft_limits(tmp_path, monkeypatch):
+    """Laser-only zeroing must put laser_wpos at (0,0,0) and avoid soft-limit crashes."""
+    pat_file = tmp_path / "laser_only_e1_nocor.pat"
+    pat_file.write_bytes(zlib.compress(struct.pack("<fII", 5.6, 4, 0)))
+
+    constants.CONFIG["tools"] = {
+        "active": "laser",
+        "laser": {"offset_x": 35.0, "offset_y": -12.5, "offset_z": 5.0},
+    }
+    constants.CONFIG["defaultprint"]["home_before_print"] = False
+    constants.CONFIG["defaultprint"]["use_custom_start"] = False
+    constants.CONFIG["defaultprint"]["apply_laser_offset"] = True
+
+    laserhead._position[:] = [5.0, 5.0, 15.0]
+    asyncio.run(laserhead.set_workspace_zero([1, 1, 1], tool="laser"))
+    assert laserhead.laser_wpos == pytest.approx([0.0, 0.0, 0.0])
+    assert laserhead._work_offset.tolist() == pytest.approx([40.0, -7.5, 20.0])
+
+    # Simulated move slightly away from Laser Zero before starting exposure
+    laserhead._position[:] = [20.0, 20.0, 25.0]
+    visited_mpos = []
+
+    async def fast_gotopoint(
+        position,
+        speed=None,
+        absolute=True,
+        check_sensors=False,
+        workspace=False,
+        validate_limits=True,
+    ):
+        laserhead._validate_target_position(
+            position, absolute=absolute, workspace=workspace
+        )
+        laserhead._update_coordinates(position, absolute=absolute, workspace=workspace)
+        visited_mpos.append(list(laserhead.mpos))
+
+    async def noop_sleep(_secs):
+        return None
+
+    monkeypatch.setattr(laserhead, "gotopoint", fast_gotopoint)
+    monkeypatch.setattr(base_mod.asyncio, "sleep", noop_sleep)
+
+    asyncio.run(laserhead.print_loop("laser_only_e1_nocor.pat"))
+    assert visited_mpos[0] == pytest.approx([5.0, 5.0, 15.0])
+    assert visited_mpos[-1] == pytest.approx([5.0, 5.0, 15.0])
+    assert laserhead.state["error_message"] is None
+
+    # If Z was never zeroed (_work_offset[2]==0 and offset_z==0), keep manual Z unchanged
+    visited_mpos.clear()
+    constants.CONFIG["tools"]["laser"] = {
+        "offset_x": 0.0,
+        "offset_y": 0.0,
+        "offset_z": 0.0,
+    }
+    laserhead._position[:] = [10.0, 10.0, 12.0]
+    laserhead._work_offset[:] = [10.0, 10.0, 0.0]
+    asyncio.run(laserhead.print_loop("laser_only_e1_nocor.pat"))
+    assert visited_mpos[0] == pytest.approx([10.0, 10.0, 12.0])
+    assert visited_mpos[-1] == pytest.approx([10.0, 10.0, 12.0])
+
+
+def test_coupled_tools_teach_offset_and_webapp_endpoints(monkeypatch):
+    """Verify active tool switching, Teach Laser Offset (X/Y/Z), and tool-aware /gotopoint."""
+
+    async def fast_gotopoint(
+        position,
+        speed=None,
+        absolute=True,
+        check_sensors=False,
+        workspace=False,
+        validate_limits=True,
+    ):
+        laserhead._validate_target_position(
+            position, absolute=absolute, workspace=workspace
+        )
+        laserhead._update_coordinates(position, absolute=absolute, workspace=workspace)
+
+    monkeypatch.setattr(laserhead, "gotopoint", fast_gotopoint)
+
+    async def run():
+        client = TestClient(webapp.app)
+        await client.post(
+            "/",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            body="password=hex",
+        )
+
+        # Invalid tool name rejected
+        res_bad = await client.post(
+            "/api/tools/active",
+            body=json.dumps({"tool": "plasma"}),
+            headers={"Content-Type": "application/json"},
+        )
+        assert res_bad.status_code == 400
+
+        # 1. Switch to spindle, move to corner & surface (50, 40, 15), Zero All
+        res_spindle = await client.post(
+            "/api/tools/active",
+            body=json.dumps({"tool": "spindle"}),
+            headers={"Content-Type": "application/json"},
+        )
+        assert res_spindle.status_code == 200
+        assert isinstance(res_spindle.json, dict)
+        assert res_spindle.json["active_tool"] == "spindle"
+
+        laserhead._position[:] = [50.0, 40.0, 15.0]
+        res_zero = await client.post(
+            "/setworkspacezero",
+            body=json.dumps({"axes": [1, 1, 1], "tool": "spindle"}),
+            headers={"Content-Type": "application/json"},
+        )
+        assert res_zero.status_code == 200
+        assert isinstance(res_zero.json, dict)
+        assert res_zero.json["wpos"] == pytest.approx([0.0, 0.0, 0.0])
+
+        # 2. Jog Laser dot sharp onto that exact same corner/surface -> Teach Offset
+        laserhead._position[:] = [15.0, 52.5, 22.0]
+        res_teach = await client.post(
+            "/api/tools/teach_laser_offset",
+            body=json.dumps({}),
+            headers={"Content-Type": "application/json"},
+        )
+        assert res_teach.status_code == 200
+        assert isinstance(res_teach.json, dict)
+        taught = res_teach.json["tools"]["laser"]
+        assert taught["offset_x"] == pytest.approx(35.0)
+        assert taught["offset_y"] == pytest.approx(-12.5)
+        assert taught["offset_z"] == pytest.approx(-7.0)
+        assert res_teach.json["laser_wpos"] == pytest.approx([0.0, 0.0, 0.0])
+
+        # 3. Switch to Laser, jog away, then Go To Laser Work Zero (0,0,0) -> returns to Laser MPOS (15, 52.5, 22)
+        res_laser = await client.post(
+            "/api/tools/active",
+            body=json.dumps({"tool": "laser"}),
+            headers={"Content-Type": "application/json"},
+        )
+        assert res_laser.status_code == 200
+        assert isinstance(res_laser.json, dict)
+        assert res_laser.json["active_tool"] == "laser"
+
+        laserhead._position[:] = [80.0, 80.0, 30.0]
+        res_goto_laser = await client.post(
+            "/gotopoint",
+            body=json.dumps(
+                {
+                    "position": [0.0, 0.0, 0.0],
+                    "absolute": True,
+                    "workspace": True,
+                    "tool": "laser",
+                }
+            ),
+            headers={"Content-Type": "application/json"},
+        )
+        assert res_goto_laser.status_code == 200
+        assert isinstance(res_goto_laser.json, dict)
+        assert res_goto_laser.json["mpos"] == pytest.approx([15.0, 52.5, 22.0])
+        assert res_goto_laser.json["laser_wpos"] == pytest.approx([0.0, 0.0, 0.0])
+
+        # 4. Go To Spindle Work Zero (0,0,0) -> returns to Spindle MPOS (50, 40, 15)
+        res_goto_spindle = await client.post(
+            "/gotopoint",
+            body=json.dumps(
+                {
+                    "position": [0.0, 0.0, 0.0],
+                    "absolute": True,
+                    "workspace": True,
+                    "tool": "spindle",
+                }
+            ),
+            headers={"Content-Type": "application/json"},
+        )
+        assert res_goto_spindle.status_code == 200
+        assert isinstance(res_goto_spindle.json, dict)
+        assert res_goto_spindle.json["mpos"] == pytest.approx([50.0, 40.0, 15.0])
+        assert res_goto_spindle.json["wpos"] == pytest.approx([0.0, 0.0, 0.0])
+
+    asyncio.run(run())
+
+
+def test_tools_linked_and_unlinked_zeroing():
+    """Verify Linked vs Unlinked zeroing for Laser and Spindle (full and per-axis)."""
+
+    async def run():
+        client = TestClient(webapp.app)
+        await client.post(
+            "/",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            body="password=hex",
+        )
+
+        # Invalid linked payload rejected
+        res_bad = await client.post(
+            "/api/tools/linked",
+            body=json.dumps({"linked": "yes"}),
+            headers={"Content-Type": "application/json"},
+        )
+        assert res_bad.status_code == 400
+
+        # 1. Start with Spindle Zero at (50, 40, 15) and switch to Unlinked
+        laserhead._position[:] = [50.0, 40.0, 15.0]
+        await client.post(
+            "/setworkspacezero",
+            body=json.dumps({"axes": [1, 1, 1], "tool": "spindle"}),
+            headers={"Content-Type": "application/json"},
+        )
+        res_unlinked = await client.post(
+            "/api/tools/linked",
+            body=json.dumps({"linked": False}),
+            headers={"Content-Type": "application/json"},
+        )
+        assert res_unlinked.status_code == 200
+        assert isinstance(res_unlinked.json, dict)
+        assert res_unlinked.json["tools_linked"] is False
+
+        # 2. Unlinked Laser Zero All at (15, 52.5, 22) -> keeps Spindle Zero, learns offset (35, -12.5, -7)
+        laserhead._position[:] = [15.0, 52.5, 22.0]
+        res_lzero = await client.post(
+            "/setworkspacezero",
+            body=json.dumps({"axes": [1, 1, 1], "tool": "laser"}),
+            headers={"Content-Type": "application/json"},
+        )
+        assert res_lzero.status_code == 200
+        assert isinstance(res_lzero.json, dict)
+        assert res_lzero.json["laser_wpos"] == pytest.approx([0.0, 0.0, 0.0])
+        assert res_lzero.json["tools"]["laser"] == pytest.approx(
+            {"offset_x": 35.0, "offset_y": -12.5, "offset_z": -7.0}
+        )
+        # Spindle Zero did not move!
+        assert laserhead._work_offset.tolist() == pytest.approx([50.0, 40.0, 15.0])
+
+        # 3. Single-axis Unlinked Laser Z=0 at Z=25 -> only offset_z changes (-10.0), X/Y unchanged
+        laserhead._position[:] = [15.0, 52.5, 25.0]
+        res_z = await client.post(
+            "/setworkspacezero",
+            body=json.dumps({"axes": [0, 0, 1], "tool": "laser"}),
+            headers={"Content-Type": "application/json"},
+        )
+        assert res_z.status_code == 200
+        assert isinstance(res_z.json, dict)
+        assert res_z.json["tools"]["laser"] == pytest.approx(
+            {"offset_x": 35.0, "offset_y": -12.5, "offset_z": -10.0}
+        )
+
+        # 4. Unlinked Spindle Zero X/Y at (60, 45, 25) -> Laser X/Y zero stays at (15, 52.5), offset becomes (45, -7.5, -10)
+        laserhead._position[:] = [60.0, 45.0, 25.0]
+        res_szero = await client.post(
+            "/setworkspacezero",
+            body=json.dumps({"axes": [1, 1, 0], "tool": "spindle"}),
+            headers={"Content-Type": "application/json"},
+        )
+        assert res_szero.status_code == 200
+        assert isinstance(res_szero.json, dict)
+        assert res_szero.json["wpos"][:2] == pytest.approx([0.0, 0.0])
+        assert res_szero.json["tools"]["laser"] == pytest.approx(
+            {"offset_x": 45.0, "offset_y": -7.5, "offset_z": -10.0}
+        )
+        assert laserhead._work_offset.tolist() == pytest.approx([60.0, 45.0, 15.0])
+
+        # 5. Re-link and zero Spindle at (80, 70, 20) -> preserves learned offset (45, -7.5, -10) and shifts Laser Zero too
+        res_linked = await client.post(
+            "/api/tools/linked",
+            body=json.dumps({"linked": True}),
+            headers={"Content-Type": "application/json"},
+        )
+        assert res_linked.status_code == 200
+        assert isinstance(res_linked.json, dict)
+        assert res_linked.json["tools_linked"] is True
+
+        laserhead._position[:] = [80.0, 70.0, 20.0]
+        res_coupled = await client.post(
+            "/setworkspacezero",
+            body=json.dumps({"axes": [1, 1, 1], "tool": "spindle"}),
+            headers={"Content-Type": "application/json"},
+        )
+        assert res_coupled.status_code == 200
+        assert isinstance(res_coupled.json, dict)
+        assert res_coupled.json["wpos"] == pytest.approx([0.0, 0.0, 0.0])
+        assert res_coupled.json["tools"]["laser"] == pytest.approx(
+            {"offset_x": 45.0, "offset_y": -7.5, "offset_z": -10.0}
+        )
+        # Laser Zero shifted to Spindle Zero - offset = (35, 77.5, 30)
+        assert res_coupled.json["laser_wpos"] == pytest.approx([45.0, -7.5, -10.0])
+
+    asyncio.run(run())
