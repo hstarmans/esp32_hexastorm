@@ -2,7 +2,7 @@ import asyncio
 import importlib.abc
 import importlib.util
 import json
-from typing import Any
+from typing import Any, ClassVar
 
 from control.camera import camera
 from control.webapp import app
@@ -930,7 +930,7 @@ def test_preview_dots_on_demand_and_scanhead_shutdown_on_esp32(monkeypatch):
     assert not hasattr(calibration, "_bounds_feeder_task")
 
     class _FakeCfg:
-        laser_timing = {
+        laser_timing: ClassVar[dict[str, int]] = {
             "bitsinscanline": 560,
             "scanline_ticks": 42000,
             "rpm": 3000,
@@ -1023,7 +1023,7 @@ def test_scan_visibility_rejects_hotpixel_noise_and_stops_scanhead(monkeypatch):
     from control import calibration, constants
 
     class _FakeCfg:
-        laser_timing = {
+        laser_timing: ClassVar[dict[str, int]] = {
             "bitsinscanline": 560,
             "scanline_ticks": 42000,
             "rpm": 3000,
@@ -1175,7 +1175,7 @@ def test_scan_visibility_ignores_isolated_coarse_glitch(monkeypatch):
     from control import calibration, constants
 
     class _FakeCfg:
-        laser_timing = {
+        laser_timing: ClassVar[dict[str, int]] = {
             "bitsinscanline": 560,
             "scanline_ticks": 42000,
             "rpm": 3000,
@@ -1348,7 +1348,7 @@ def test_capture_jpeg_with_preview_double_buffer_discards_two_frames_and_tops_up
     write_reps: list[int] = []
 
     class _FakeCfg:
-        laser_timing = {
+        laser_timing: ClassVar[dict[str, int]] = {
             "bitsinscanline": 560,
             "scanline_ticks": 42000,
             "rpm": 3000,

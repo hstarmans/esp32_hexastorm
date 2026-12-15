@@ -94,6 +94,18 @@ A visual overview of the webserver interface after successful login:
 
 <img src="images/webserver.png" align="center" height="500"/>
 
+<details>
+<summary>UI Evolution (historical screenshots)</summary>
+
+| Date | Milestone | Screenshot |
+| :--- | :--- | :--- |
+| 2026-11-13 | Updated GUI | <img src="images/history/2026-11-13_webserver.png" height="220"/> |
+| 2026-07-16 | G-code support | <img src="images/history/2026-07-16_webserver.png" height="220"/> |
+| 2025-12-13 | Full printing controls | <img src="images/history/2025-12-13_webserver.png" height="220"/> |
+| 2025-02-25 | Initial web interface | <img src="images/history/2025-02-25_webserver.png" height="220"/> |
+
+</details>
+
 ---
 
 ## Local Development & Testing
