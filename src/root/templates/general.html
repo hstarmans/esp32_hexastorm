@@ -19,37 +19,30 @@
     <div class="card-body d-flex flex-column gap-3 p-3">
 
         <div class="hx-file-list flex-grow-1">
-            {% if state['files'] %}
-                {% for file in state['files'] %}
+            <template x-for="file in $store.machine.files" :key="file">
                 <div class="hx-file-row">
-                    {% if file.endswith('.gcode') or file.endswith('.nc') or file.endswith('.tap') %}
-                    <i class="bi bi-tools text-warning flex-shrink-0" title="CNC G-code"></i>
-                    {% else %}
-                    <i class="bi bi-brightness-high text-info flex-shrink-0" title="Laser Pattern"></i>
-                    {% endif %}
-                    <span class="font-monospace text-truncate flex-grow-1" style="color: var(--hx-text);" title="{{file}}">{{file}}</span>
+                    <i class="bi flex-shrink-0"
+                       :class="['.gcode', '.nc', '.tap'].some(ext => file.toLowerCase().endsWith(ext)) ? 'bi-tools text-warning' : 'bi-brightness-high text-info'"
+                       :title="['.gcode', '.nc', '.tap'].some(ext => file.toLowerCase().endsWith(ext)) ? 'CNC G-code' : 'Laser Pattern'"></i>
+                    <span class="font-monospace text-truncate flex-grow-1" style="color: var(--hx-text);" :title="file" x-text="file"></span>
                     <div class="d-flex align-items-center gap-1 flex-shrink-0">
                         <button type="button" class="hx-btn-icon text-success"
-                                data-file="{{file}}"
-                                @click="window.dispatchEvent(new CustomEvent('hexastorm:select-print-file', { detail: { file: $el.dataset.file } }))"
-                                title="Configure &amp; Start {{file}}">
+                                @click="window.dispatchEvent(new CustomEvent('hexastorm:select-print-file', { detail: { file } }))"
+                                :title="'Configure & Start ' + file">
                             <i class="bi bi-play-fill"></i>
                         </button>
                         <button type="button" class="hx-btn-icon text-danger"
-                                data-file="{{file}}"
-                                @click="window.dispatchEvent(new CustomEvent('hexastorm:select-delete-file', { detail: { file: $el.dataset.file } }))"
-                                title="Delete {{file}}">
+                                @click="window.dispatchEvent(new CustomEvent('hexastorm:select-delete-file', { detail: { file } }))"
+                                :title="'Delete ' + file">
                             <i class="bi bi-trash"></i>
                         </button>
                     </div>
                 </div>
-                {% endfor %}
-            {% else %}
-                <div class="text-center py-4 px-2" style="color: var(--hx-text-muted);">
-                    <i class="bi bi-folder2-open fs-3 d-block mb-1 opacity-50"></i>
-                    <div class="small">No job files uploaded yet</div>
-                </div>
-            {% endif %}
+            </template>
+            <div x-show="$store.machine.files.length === 0" class="text-center py-4 px-2" style="color: var(--hx-text-muted);">
+                <i class="bi bi-folder2-open fs-3 d-block mb-1 opacity-50"></i>
+                <div class="small">No job files uploaded yet</div>
+            </div>
         </div>
 
         <button class="btn btn-success w-100 py-2 fw-semibold shadow-sm d-flex align-items-center justify-content-center gap-2"
@@ -65,18 +58,10 @@
             laserPower = {{ state['job']['laserpower'] }};
             exposure = {{ state['job']['exposureperline'] }};
             singleFacet = {{ 'true' if state['job']['singlefacet'] else 'false' }};
-            applyLaserOffset = {{ 'true' if state['job'].get('apply_laser_offset') else 'false' }};
             laneWidthCorrection = {{ state['job']['lanewidth_correction'] }};
             posX = {{ state['job']['workspace_origin'][0] }};
             posY = {{ state['job']['workspace_origin'][1] }};
             posZ = {{ state['job']['workspace_origin'][2] }};
-            
-            // Set initial file and trigger detection
-            selectedFile = $refs.fileSelect.value;
-            detectMode(selectedFile);
-            
-            // Watch for changes in the dropdown
-            $watch('selectedFile', value => detectMode(value));
          ">
 
         <div class="modal-content bg-dark border-secondary text-light">
@@ -92,9 +77,9 @@
                         <label for="printjobfilename" class="form-label text-muted small">Select File</label>
                         <select id="printjobfilename" class="form-select bg-black text-light border-secondary"
                             x-model="selectedFile" x-ref="fileSelect">
-                            {% for file in state['files'] %}
-                            <option value="{{file}}">{{file}}</option>
-                            {% endfor %}
+                            <template x-for="file in $store.machine.files" :key="file">
+                                <option :value="file" :selected="file === selectedFile" x-text="file"></option>
+                            </template>
                         </select>
                     </div>
 
@@ -160,17 +145,6 @@
                                 <span x-show="!canEditAdvancedSettings" class="text-warning small ms-1">(Locked)</span>
                             </label>
                         </div>
-
-                        <div class="form-check form-switch mb-4">
-                            <input class="form-check-input" type="checkbox" role="switch" id="applylaseroffset"
-                                x-model="applyLaserOffset">
-                            <label class="form-check-label text-light" for="applylaseroffset">
-                                Use Laser Zero / tool offset (X, Y, Z)
-                            </label>
-                            <div class="form-text text-muted small">
-                                Moves the laser to Laser Work Zero (0, 0, 0), matching Spindle Zero shifted by (-offset_x, -offset_y, -offset_z) when using both tools.
-                            </div>
-                        </div>
                     </div>
 
                     <hr class="border-secondary opacity-50">
@@ -226,8 +200,9 @@
                     </div>
 
                     <div class="mt-3 text-success small" x-show="!useCustomStart">
-                        <i class="bi bi-info-circle"></i> The job will start at the current Workspace Origin (WPOS
-                        0,0,0).
+                        <i class="bi bi-info-circle"></i>
+                        <span x-show="jobMode === 'laser'">The job will start at Laser Work Zero (Laser WPOS 0, 0, 0).</span>
+                        <span x-show="jobMode === 'cnc'">The job will start at Spindle Work Zero (Spindle WPOS 0, 0, 0).</span>
                     </div>
                 </form>
             </div>
@@ -245,7 +220,7 @@
 </div>
 
 <div class="modal fade" id="uploadfilemodal" tabindex="-1" aria-hidden="true"
-    x-data="fileUploader([{% for file in state['files'] %}'{{ file }}',{% endfor %}])" @show.bs.modal="reset()"
+    x-data="fileUploader" @show.bs.modal="reset()"
     @hidden.bs.modal="reset()">
     <div class="modal-dialog">
         <div class="modal-content bg-dark border-secondary text-light">
@@ -305,8 +280,9 @@
     </div>
 </div>
 
-<div class="modal fade" id="deletefilemodal" tabindex="-1" aria-hidden="true">
-    <div class="modal-dialog" x-data="fileDeleter">
+<div class="modal fade" id="deletefilemodal" tabindex="-1" aria-hidden="true"
+    x-data="fileDeleter" @hidden.bs.modal="confirming = false; errorMessage = ''">
+    <div class="modal-dialog">
         <div class="modal-content bg-dark border-secondary text-light">
 
             <div class="modal-header border-secondary">
@@ -323,10 +299,10 @@
                         <label for="filetodelete" class="form-label text-muted small">Select File to Delete</label>
 
                         <select id="filetodelete" class="form-select bg-dark text-light border-secondary"
-                            x-ref="fileSelector" @change="errorMessage = ''">
-                            {% for file in state['files'] %}
-                            <option value="{{file}}">{{file}}</option>
-                            {% endfor %}
+                            x-model="selectedFile" x-ref="fileSelector" @change="confirming = false; errorMessage = ''">
+                            <template x-for="file in $store.machine.files" :key="file">
+                                <option :value="file" :selected="file === selectedFile" x-text="file"></option>
+                            </template>
                         </select>
                     </div>
                 </form>

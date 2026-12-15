@@ -274,6 +274,7 @@
         </div>
     </div>
 
+    <script>window.__INITIAL_FILES__ = [{% for file in state['files'] %}'{{ file.replace('\\', '\\\\').replace("'", "\\'") }}',{% endfor %}];</script>
     <script src="static/home.js?v={{ state.get('asset_version', '14') }}"></script>
     {% include 'base_footer.html' %}
 </body>

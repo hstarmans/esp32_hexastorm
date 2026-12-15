@@ -8,9 +8,12 @@ from typing import Any
 import pytest
 
 from control import constants, webapp
+from control.camera import camera
 from control.laserhead import base as base_mod
 from control.laserhead import laserhead
 from microdot.test_client import TestClient
+
+_REAL_UPDATE_CONFIG = constants.update_config
 
 
 @pytest.fixture(autouse=True)
@@ -132,6 +135,8 @@ def test_auth_login_logout_and_template_render():
         assert 'x-data="movement"' in home_html
         assert 'x-data="commands"' in home_html
         assert 'x-data="printLauncher"' in home_html
+        assert "window.__INITIAL_FILES__" in home_html
+        assert 'x-for="file in $store.machine.files"' in home_html
         assert "static/home.js" in home_html
 
         res_logout = await client.get("/logout")
@@ -326,6 +331,9 @@ def test_upload_and_delete_file_endpoints(tmp_path, monkeypatch):
         assert res_no_name.status_code == 400
 
         payload = b"HEXASTORM_PAT_DATA_1234"
+        prev_ver = laserhead._state_version
+        upload_waiter = asyncio.create_task(laserhead.statechange.wait())
+        await asyncio.sleep(0)
         res_ok = await client.post(
             "/upload",
             headers={
@@ -335,9 +343,28 @@ def test_upload_and_delete_file_endpoints(tmp_path, monkeypatch):
             body=payload,
         )
         assert res_ok.status_code == 200
+        await asyncio.wait_for(upload_waiter, timeout=1.0)
+        assert laserhead._state_version == prev_ver + 1
         expected_file = tmp_path / "board_e1_nocor.pat"
         assert expected_file.is_file()
         assert expected_file.read_bytes() == payload
+        assert "board_e1_nocor.pat" in webapp.devicestate.data["files"]
+        assert _json(res_ok)["files"] == webapp.devicestate.data["files"]
+
+        res_second = await client.post(
+            "/upload",
+            headers={
+                "Content-Disposition": 'attachment; filename="alpha_job.pat"',
+                "Content-Type": "application/octet-stream",
+            },
+            body=b"ALPHA",
+        )
+        assert res_second.status_code == 200
+        assert webapp.devicestate.data["files"] == [
+            "alpha_job.pat",
+            "board_e1_nocor.pat",
+        ]
+        assert _json(res_second)["files"] == webapp.devicestate.data["files"]
 
         monkeypatch.setitem(
             constants.CONFIG["webserver"], "max_content_length", 0.000001
@@ -363,13 +390,21 @@ def test_upload_and_delete_file_endpoints(tmp_path, monkeypatch):
         )
         assert res_del_404.status_code == 404
 
+        prev_ver = laserhead._state_version
+        delete_waiter = asyncio.create_task(laserhead.statechange.wait())
+        await asyncio.sleep(0)
         res_del_ok = await client.post(
             "/deletefile",
             body=json.dumps({"file": "board_e1_nocor.pat"}),
             headers={"Content-Type": "application/json"},
         )
         assert res_del_ok.status_code == 200
+        await asyncio.wait_for(delete_waiter, timeout=1.0)
+        assert laserhead._state_version == prev_ver + 1
         assert not expected_file.exists()
+        assert "board_e1_nocor.pat" not in webapp.devicestate.data["files"]
+        assert webapp.devicestate.data["files"] == ["alpha_job.pat"]
+        assert _json(res_del_ok)["files"] == webapp.devicestate.data["files"]
 
     asyncio.run(run())
 
@@ -519,3 +554,195 @@ def test_frontend_routes_match_registered_webapp_routes():
         )
     ]
     assert not missing, f"Frontend references unregistered routes: {missing}"
+
+
+def test_save_settings_after_abort_and_without_camera(monkeypatch, tmp_path):
+    """Verify saving settings succeeds after /control/abort even when camera.cam is None."""
+    monkeypatch.setattr(constants, "CONFIG_FILE", str(tmp_path / "config.json"))
+    monkeypatch.setattr(constants, "update_config", _REAL_UPDATE_CONFIG)
+    monkeypatch.setattr(webapp, "update_config", _REAL_UPDATE_CONFIG)
+
+    orig_cam = camera.cam
+
+    async def run():
+        client = TestClient(webapp.app)
+        await login(client)
+
+        res_abort = await client.post("/control/abort")
+        assert res_abort.status_code == 200
+        assert _json(res_abort)["estop"] is True
+
+        camera.cam = None
+
+        res_get = await client.get("/api/settings")
+        assert res_get.status_code == 200
+        motors = copy.deepcopy(_json(res_get)["motors"])
+        motors["y"]["stallguard_threshold"] = 120
+
+        res_save = await client.post(
+            "/api/settings",
+            body=json.dumps({"motors": motors}),
+            headers={"Content-Type": "application/json"},
+        )
+        assert res_save.status_code == 200
+        save_data = _json(res_save)
+        assert save_data["status"] == "success"
+        assert "UNLOCK" in save_data["message"]
+        assert constants.CONFIG["motors"]["y"]["stallguard_threshold"] == 120
+
+        res_reset = await client.post("/control/reset")
+        assert res_reset.status_code == 200
+        assert _json(res_reset)["estop"] is False
+
+    try:
+        asyncio.run(run())
+    finally:
+        camera.cam = orig_cam
+
+
+def _write_test_pat(
+    path: Path, lanes: int, facets_lane: int, words_per_line: int
+) -> int:
+    """Create a minimal zlib-compressed .pat file and return bytes per scanline."""
+    import struct
+    import zlib
+
+    from hexastorm.config import Spi
+
+    bytes_per_word = Spi.command_bytes + Spi.word_bytes
+    ev_words = words_per_line - 1
+    payload = (1000 << 17) | ((ev_words & 0xFFFF) << 1) | 1
+    hdr = (
+        bytes([Spi.Commands.write])
+        + payload.to_bytes(7, "big")
+        + bytes([Spi.Instructions.scanline])
+    )
+    line_pkt = hdr + (b"\x00" * (ev_words * bytes_per_word))
+    header = struct.pack("<fII", 5.6, facets_lane, lanes)
+    raw = header + (line_pkt * (lanes * facets_lane))
+    path.write_bytes(zlib.compress(raw))
+    return len(line_pkt)
+
+
+def test_print_loop_chunks_dense_scanlines_under_fifo_margin(tmp_path, monkeypatch):
+    """Verify print_loop splits dense scanline bursts under fifo_margin_words // 2."""
+    pat_file = tmp_path / "dense_e4_cor.pat"
+    line_bytes = _write_test_pat(
+        pat_file, lanes=1, facets_lane=50, words_per_line=14
+    )
+    monkeypatch.setitem(constants.CONFIG["webserver"], "job_folder", str(tmp_path))
+    monkeypatch.setitem(constants.CONFIG["defaultprint"], "exposureperline", 1)
+    monkeypatch.setitem(constants.CONFIG["defaultprint"], "singlefacet", False)
+    monkeypatch.setattr(laserhead.cfg.hdl_cfg, "fifo_margin_words", 600)
+    monkeypatch.setattr(laserhead.cfg.hdl_cfg, "lines_chunk", 50)
+
+    orig_sleep = asyncio.sleep
+
+    async def fast_sleep(_t):
+        await orig_sleep(0)
+
+    async def noop(*_args, **_kwargs):
+        return None
+
+    async def fake_sync(_val=True):
+        return True
+
+    async def fake_remap(facet_id=0):
+        return 0
+
+    bursts: list[bytes] = []
+
+    async def spy_send_command(cmd, timeout=0, debug=False):
+        if timeout:
+            bursts.append(bytes(cmd))
+        return bytearray(cmd)
+
+    monkeypatch.setattr(base_mod.asyncio, "sleep", fast_sleep)
+    monkeypatch.setattr(laserhead, "flush_buffer", noop)
+    monkeypatch.setattr(laserhead, "gotopoint", noop)
+    monkeypatch.setattr(laserhead, "enable_comp", noop)
+    monkeypatch.setattr(laserhead, "synchronize", fake_sync)
+    monkeypatch.setattr(laserhead, "remap", fake_remap)
+    monkeypatch.setattr(laserhead, "write_line", noop)
+    monkeypatch.setattr(laserhead, "wait_fifo_empty", noop)
+    monkeypatch.setattr(laserhead, "send_command", spy_send_command)
+
+    asyncio.run(laserhead.print_loop("dense_e4_cor.pat"))
+
+    max_allowed_bytes = (600 // 2) * 9
+    assert len(bursts) >= 3
+    assert all(len(b) <= max_allowed_bytes for b in bursts)
+    assert sum(len(b) for b in bursts) == 50 * line_bytes
+
+
+def test_print_loop_timeout_sets_clear_error_and_cleans_up(tmp_path, monkeypatch):
+    """Verify bare asyncio.TimeoutError in print_loop surfaces a clear error and stops printing."""
+    pat_file = tmp_path / "timeout_e4_cor.pat"
+    _write_test_pat(pat_file, lanes=1, facets_lane=5, words_per_line=4)
+    monkeypatch.setitem(constants.CONFIG["webserver"], "job_folder", str(tmp_path))
+
+    orig_sleep = asyncio.sleep
+
+    async def fast_sleep(_t):
+        await orig_sleep(0)
+
+    async def noop(*_args, **_kwargs):
+        return None
+
+    async def fake_sync(_val=True):
+        return True
+
+    async def fake_remap(facet_id=0):
+        return 0
+
+    async def failing_send_command(cmd, timeout=0, debug=False):
+        if timeout:
+            raise asyncio.TimeoutError()
+        return bytearray(cmd)
+
+    monkeypatch.setattr(base_mod.asyncio, "sleep", fast_sleep)
+    monkeypatch.setattr(laserhead, "flush_buffer", noop)
+    monkeypatch.setattr(laserhead, "gotopoint", noop)
+    monkeypatch.setattr(laserhead, "enable_comp", noop)
+    monkeypatch.setattr(laserhead, "synchronize", fake_sync)
+    monkeypatch.setattr(laserhead, "remap", fake_remap)
+    monkeypatch.setattr(laserhead, "wait_fifo_empty", noop)
+    monkeypatch.setattr(laserhead, "send_command", failing_send_command)
+
+    async def run():
+        client = TestClient(webapp.app)
+        await login(client)
+        res = await client.post(
+            "/print/control",
+            body=json.dumps(
+                {
+                    "action": "start",
+                    "file": "timeout_e4_cor.pat",
+                    "laserpower": 130,
+                    "exposureperline": 1,
+                    "singlefacet": False,
+                    "lanewidth_correction": 0.0,
+                    "workspace_origin": [0, 0, 0],
+                    "home_before_print": False,
+                    "use_custom_start": False,
+                }
+            ),
+            headers={"Content-Type": "application/json"},
+        )
+        assert res.status_code == 200
+
+        for _ in range(50):
+            await orig_sleep(0.01)
+            if laserhead.state["error_message"]:
+                break
+
+        err_msg = laserhead.state["error_message"]
+        assert laserhead.state["printing"] is False
+        assert laserhead.enable_steppers is False
+        assert err_msg
+        assert "RuntimeError" in err_msg
+        assert "FPGA FIFO timeout" in err_msg
+        assert "lane 1/1" in err_msg
+
+    asyncio.run(run())
+

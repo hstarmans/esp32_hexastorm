@@ -5,6 +5,7 @@ Unified controller using the 'camera' module (real on ESP32, mock on CPython).
 """
 
 import logging
+import sys
 
 from camera import (
     Camera,
@@ -100,7 +101,8 @@ class AnalysisModeContext:
 class CameraController:
     """Unified Camera Controller for Hexastorm."""
 
-    def __init__(self):
+    def __init__(self, i2c=None):
+        self.i2c = i2c
         self.cfg = PlatformConfig(test=False)
         self.cam_cfg = self.cfg.esp32_cfg["camera"]
         self.settings = self.cam_cfg["settings"]
@@ -295,6 +297,14 @@ class CameraController:
             f"Camera optical registers applied: exposure={self.exposure_ms}ms (aec={aec}), AEC/AGC/AWB=OFF, BPC/WPC=ON"
         )
 
+    def _get_shared_i2c(self):
+        """Return a shared machine.I2C bus (e.g. from laserhead) without triggering hardware imports."""
+        if self.i2c is not None:
+            return self.i2c
+        lh_mod = sys.modules.get("control.laserhead")
+        lh = getattr(lh_mod, "laserhead", None) if lh_mod is not None else None
+        return getattr(lh, "i2c", None)
+
     def init_camera(self):
         """Initialize camera hardware or mock instance."""
         if self.cam is not None:
@@ -308,26 +318,35 @@ class CameraController:
             pass
 
         try:
-            logger.info(
-                f"Initializing camera (D0={self.data_pins[0]}, SDA={self.sda_pin}, SCL={self.scl_pin}, XCLK_FREQ={self.xclk_freq})..."
-            )
-            self.cam = Camera(
-                data_pins=self.data_pins,
-                vsync_pin=self.vsync_pin,
-                href_pin=self.href_pin,
-                sda_pin=self.sda_pin,
-                scl_pin=self.scl_pin,
-                pclk_pin=self.pclk_pin,
-                xclk_pin=self.xclk_pin,
-                xclk_freq=self.xclk_freq,
-                pixel_format=self.settings["pixel_format"],
-                frame_size=self.settings["frame_size"],
-                jpeg_quality=self.settings["jpeg_quality"],
-                fb_count=self.web_fb_count,
-                grab_mode=self.settings["grab_mode"],
-                reset_pin=self.reset_pin,
-                powerdown_pin=self.pwdn_pin,
-            )
+            shared_i2c = self._get_shared_i2c()
+            cam_kwargs = {
+                "data_pins": self.data_pins,
+                "vsync_pin": self.vsync_pin,
+                "href_pin": self.href_pin,
+                "pclk_pin": self.pclk_pin,
+                "xclk_pin": self.xclk_pin,
+                "xclk_freq": self.xclk_freq,
+                "pixel_format": self.settings["pixel_format"],
+                "frame_size": self.settings["frame_size"],
+                "jpeg_quality": self.settings["jpeg_quality"],
+                "fb_count": self.web_fb_count,
+                "grab_mode": self.settings["grab_mode"],
+                "reset_pin": self.reset_pin,
+                "powerdown_pin": self.pwdn_pin,
+            }
+            if shared_i2c is not None:
+                logger.info(
+                    f"Initializing camera (D0={self.data_pins[0]}, shared I2C={shared_i2c}, XCLK_FREQ={self.xclk_freq})..."
+                )
+                cam_kwargs["i2c"] = shared_i2c
+            else:
+                logger.info(
+                    f"Initializing camera (D0={self.data_pins[0]}, SDA={self.sda_pin}, SCL={self.scl_pin}, XCLK_FREQ={self.xclk_freq})..."
+                )
+                cam_kwargs["sda_pin"] = self.sda_pin
+                cam_kwargs["scl_pin"] = self.scl_pin
+
+            self.cam = Camera(**cam_kwargs)
 
             if self.cam is None:
                 raise RuntimeError("Camera initialization failed, self.cam is None")

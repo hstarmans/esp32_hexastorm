@@ -2023,3 +2023,41 @@ def test_analysis_mode_enforces_min_and_max_calibration_exposure_and_restores(
     finally:
         constants.CONFIG["calibration"]["camera_exposure_ms"] = orig_cfg_exp
         camera.set_exposure_ms(orig_exp)
+
+
+def test_camera_controller_shares_laserhead_i2c_bus(monkeypatch):
+    """Verify CameraController shares laserhead.i2c via i2c= and falls back to sda/scl when absent."""
+    import control.camera as cam_mod
+    from control.laserhead import laserhead
+
+    captured = []
+    real_camera_cls = cam_mod.Camera
+
+    class SpyCamera(real_camera_cls):
+        def __init__(self, *args, **kwargs):
+            captured.append(dict(kwargs))
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(cam_mod, "Camera", SpyCamera)
+
+    # Case A: shared I2C from control.laserhead.laserhead
+    fake_i2c = object()
+    monkeypatch.setattr(laserhead, "i2c", fake_i2c, raising=False)
+    cam_mod.CameraController()
+    assert captured[-1].get("i2c") is fake_i2c
+    assert "sda_pin" not in captured[-1]
+    assert "scl_pin" not in captured[-1]
+
+    # Case B: no shared I2C -> falls back to configured sda_pin/scl_pin
+    monkeypatch.delattr(laserhead, "i2c", raising=False)
+    cam_mod.CameraController()
+    assert "i2c" not in captured[-1]
+    assert captured[-1]["sda_pin"] == 18
+    assert captured[-1]["scl_pin"] == 17
+
+    # Case C: explicit i2c argument overrides module lookup
+    explicit_i2c = object()
+    cam_mod.CameraController(i2c=explicit_i2c)
+    assert captured[-1].get("i2c") is explicit_i2c
+    assert "sda_pin" not in captured[-1]
+    assert "scl_pin" not in captured[-1]

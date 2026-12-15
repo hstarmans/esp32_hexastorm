@@ -376,7 +376,10 @@ def update_config():
     if "calibration" in CONFIG:
         from .camera import camera
 
-        camera.set_exposure_ms(CONFIG["calibration"]["camera_exposure_ms"])
+        try:
+            camera.set_exposure_ms(CONFIG["calibration"]["camera_exposure_ms"])
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"Could not apply camera exposure during config update: {e}")
 
 
 def _get_build_version(attr_name, cfg_section):

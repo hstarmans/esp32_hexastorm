@@ -30,6 +30,7 @@ interface Window {
     };
     diodeTest: () => void;
     saveFacetMeans: () => void;
+    __INITIAL_FILES__?: string[];
 }
 
 /**

@@ -51,6 +51,7 @@
  * @property {number} [notauthorized] - Optional flag if session is invalid
  * @property {string} [status] - Optional operational status message
  * @property {string|null} [error_message] - Optional error message from print job
+ * @property {string[]} [files] - Available job filenames in the upload folder
  */
 
 // --- MAIN LOGIC ---
@@ -381,6 +382,21 @@ document.addEventListener("alpine:init", () => {
         },
 
         estimatedRemainingTime: 'Calculating...',
+        /** @type {string[]} */
+        files: Array.isArray(window.__INITIAL_FILES__) ? [...window.__INITIAL_FILES__] : [],
+
+        /** @param {string[]} files */
+        setFiles(files) {
+            if (!Array.isArray(files)) return;
+            const next = [...files];
+            if (
+                next.length === this.files.length &&
+                next.every((f, idx) => f === this.files[idx])
+            ) {
+                return;
+            }
+            this.files = next;
+        },
 
         /**
          * Updates the store with data from the server
@@ -425,6 +441,9 @@ document.addEventListener("alpine:init", () => {
             }
             if (data.tools) {
                 this.tools = data.tools;
+            }
+            if (Array.isArray(data.files)) {
+                this.setFiles(data.files);
             }
 
             if (this.job && this.job.currentline >= 50 && this.job.totallines && this.job.printingtime > 0) {
@@ -648,26 +667,27 @@ document.addEventListener("alpine:init", () => {
     }));
 
     // 5. UPLOAD LOGIC
-    Alpine.data("fileUploader", (existingFiles = []) => ({
+    Alpine.data("fileUploader", () => ({
         /** @type {File | null} */
         file: null,
         isUploading: false,
-        isDuplicate: false,
         progress: 0,
         errorMessage: '',
-        existingFiles: Array.isArray(existingFiles) ? existingFiles : [],
         /** @type {XMLHttpRequest | null} */
         xhr: null,
+
+        get isDuplicate() {
+            const files = Alpine.store('machine')?.files;
+            return Boolean(this.file && Array.isArray(files) && files.includes(this.file.name));
+        },
 
         /** @param {Event} e */
         handleFileSelect(e) {
             const target = /** @type {HTMLInputElement} */ (e.target);
             if (target.files && target.files.length > 0) {
                 this.file = target.files[0];
-                this.isDuplicate = this.existingFiles.includes(this.file.name);
             } else {
                 this.file = null;
-                this.isDuplicate = false;
             }
             this.errorMessage = '';
             this.progress = 0;
@@ -675,7 +695,6 @@ document.addEventListener("alpine:init", () => {
 
         reset() {
             this.file = null;
-            this.isDuplicate = false;
             this.progress = 0;
             this.isUploading = false;
             this.errorMessage = '';
@@ -708,9 +727,19 @@ document.addEventListener("alpine:init", () => {
 
                 if (this.xhr.status === 200) {
                     this.progress = 100;
+                    try {
+                        const payload = JSON.parse(this.xhr.responseText || '{}');
+                        if (Array.isArray(payload?.files)) {
+                            Alpine.store('machine').setFiles(payload.files);
+                        }
+                    } catch (_) { }
                     setTimeout(() => {
                         this.reset();
-                        window.location.reload();
+                        const modalEl = document.getElementById('uploadfilemodal');
+                        if (modalEl) {
+                            // @ts-ignore
+                            bootstrap.Modal.getOrCreateInstance(modalEl).hide();
+                        }
                     }, 500);
                 } else {
                     this.handleError(`Server Error: ${this.xhr.status} - ${this.xhr.statusText}`);
@@ -754,22 +783,47 @@ document.addEventListener("alpine:init", () => {
         selectedFile: '',
         errorMessage: '',
 
-        init() {
-            this.$watch('$refs.fileSelector.value', (val) => {
-                this.selectedFile = val || '';
+        /** @param {string[]} files */
+        syncSelectedFile(files) {
+            const list = Array.isArray(files) ? files : [];
+            if (list.length === 0) {
+                this.selectedFile = '';
                 this.confirming = false;
+            } else if (!this.selectedFile || !list.includes(this.selectedFile)) {
+                this.selectedFile = list[0];
+                this.confirming = false;
+            }
+            this.$nextTick(() => {
+                // @ts-ignore
+                const select = this.$refs.fileSelector;
+                if (select && select.value !== this.selectedFile) {
+                    select.value = this.selectedFile;
+                }
+            });
+        },
+
+        init() {
+            this.syncSelectedFile(Alpine.store('machine').files);
+
+            this.$watch('$store.machine.files', (files) => {
+                this.syncSelectedFile(files);
+            });
+
+            this.$watch('selectedFile', () => {
                 this.errorMessage = '';
             });
 
             window.addEventListener('hexastorm:select-delete-file', (ev) => {
                 const file = ev instanceof CustomEvent ? ev.detail?.file : '';
                 if (!file) return;
-                // @ts-ignore
-                const select = this.$refs.fileSelector;
-                if (select) select.value = file;
                 this.selectedFile = file;
                 this.errorMessage = '';
                 this.confirming = true;
+                this.$nextTick(() => {
+                    // @ts-ignore
+                    const select = this.$refs.fileSelector;
+                    if (select) select.value = file;
+                });
                 const modalEl = document.getElementById('deletefilemodal');
                 if (modalEl) {
                     // @ts-ignore
@@ -782,11 +836,12 @@ document.addEventListener("alpine:init", () => {
             /** @type {HTMLSelectElement} */
             // @ts-ignore
             const select = this.$refs.fileSelector;
-            if (!select || !select.value) {
+            const target = this.selectedFile || (select ? select.value : '');
+            if (!target) {
                 this.errorMessage = 'Please select a file first.';
                 return;
             }
-            this.selectedFile = select.value;
+            this.selectedFile = target;
             this.errorMessage = '';
             this.confirming = true;
         },
@@ -810,7 +865,18 @@ document.addEventListener("alpine:init", () => {
                 });
 
                 if (res.ok) {
-                    window.location.reload();
+                    try {
+                        const payload = await res.json();
+                        if (Array.isArray(payload?.files)) {
+                            Alpine.store('machine').setFiles(payload.files);
+                        }
+                    } catch (_) { }
+                    this.confirming = false;
+                    const modalEl = document.getElementById('deletefilemodal');
+                    if (modalEl) {
+                        // @ts-ignore
+                        bootstrap.Modal.getOrCreateInstance(modalEl).hide();
+                    }
                 } else {
                     const err = await res.json();
                     this.errorMessage = "Error: " + (err.error || res.statusText);
@@ -839,20 +905,36 @@ document.addEventListener("alpine:init", () => {
         posY: 0,
         posZ: 0,
         singleFacet: false,
-        applyLaserOffset: true,
         laneWidthCorrection: 0,
         isStarting: false,
         homeBeforePrint: false,
         useCustomStart: false,
         canEditAdvancedSettings: true,
 
-        init() {
+        /** @param {string[]} files */
+        syncSelectedFile(files) {
+            const list = Array.isArray(files) ? files : [];
+            if (list.length === 0) {
+                this.selectedFile = '';
+                return;
+            }
+            if (!this.selectedFile || !list.includes(this.selectedFile)) {
+                this.selectedFile = list[0];
+            }
+            this.detectMode(this.selectedFile);
             this.$nextTick(() => {
                 const select = /** @type {HTMLSelectElement | null} */ (this.$refs.fileSelect);
-                if (select && select.options.length > 0) {
-                    this.selectedFile = select.options[0].value;
-                    this.detectMode(this.selectedFile);
+                if (select && select.value !== this.selectedFile) {
+                    select.value = this.selectedFile;
                 }
+            });
+        },
+
+        init() {
+            this.syncSelectedFile(Alpine.store('machine').files);
+
+            this.$watch('$store.machine.files', (files) => {
+                this.syncSelectedFile(files);
             });
 
             this.$watch('selectedFile', (value) => {
@@ -865,6 +947,10 @@ document.addEventListener("alpine:init", () => {
                 if (!file) return;
                 this.selectedFile = file;
                 this.detectMode(file);
+                this.$nextTick(() => {
+                    const select = /** @type {HTMLSelectElement | null} */ (this.$refs.fileSelect);
+                    if (select) select.value = file;
+                });
                 const modalEl = document.getElementById('printjobmodal');
                 if (modalEl) {
                     // @ts-ignore
@@ -912,7 +998,6 @@ document.addEventListener("alpine:init", () => {
                     laserpower: Number(this.laserPower),
                     exposureperline: Number(this.exposure),
                     singlefacet: this.singleFacet,
-                    apply_laser_offset: this.applyLaserOffset,
                     lanewidth_correction: Number(this.laneWidthCorrection),
                     home_before_print: this.homeBeforePrint,
                     use_custom_start: this.useCustomStart,
@@ -1108,6 +1193,7 @@ document.addEventListener("alpine:init", () => {
                 });
 
                 if (res.ok) {
+                    const data = await res.json().catch(() => null);
                     // Keep Alpine global store in sync without overwriting runtime task fields
                     // @ts-ignore
                     const storeMachine = Alpine.store('machine');
@@ -1119,7 +1205,9 @@ document.addEventListener("alpine:init", () => {
                         storeMachine.tools = JSON.parse(JSON.stringify(this.tools));
                     }
                     this.saveStatus = 'saved';
-                    this.saveMessage = 'Saved. Network changes require a reboot.';
+                    this.saveMessage = (data?.message && data.message !== 'Settings saved')
+                        ? data.message
+                        : 'Saved. Network changes require a reboot.';
                     setTimeout(() => {
                         if (this.saveStatus === 'saved') {
                             this.saveStatus = '';
@@ -1127,8 +1215,10 @@ document.addEventListener("alpine:init", () => {
                         }
                     }, 4000);
                 } else {
+                    const errData = await res.json().catch(() => null);
+                    const detail = errData?.error || errData?.message || ('HTTP ' + res.status);
                     this.saveStatus = 'error';
-                    this.saveMessage = 'Failed to save settings.';
+                    this.saveMessage = 'Failed to save settings: ' + detail;
                 }
             } catch (err) {
                 this.saveStatus = 'error';
@@ -1366,7 +1456,7 @@ document.addEventListener("alpine:init", () => {
             denoise: true,
             darkLoading: false,
             autoRefresh: false,
-            refreshInterval: 5,
+            refreshInterval: 2,
             loading: false,
             errorMsg: /** @type {string | null} */ (null),
             lastUpdated: 'Not yet captured',
@@ -1796,7 +1886,7 @@ document.addEventListener("alpine:init", () => {
                     const t0 = performance.now();
                     await this.refresh();
                     if (!this.autoRefresh || seq !== autoSeq) return;
-                    const intervalMs = Math.max(200, Number(this.refreshInterval || 5) * 1000);
+                    const intervalMs = Math.max(200, Number(this.refreshInterval || 2) * 1000);
                     const waitMs = Math.max(50, intervalMs - (performance.now() - t0));
                     autoTimer = window.setTimeout(loop, waitMs);
                 };

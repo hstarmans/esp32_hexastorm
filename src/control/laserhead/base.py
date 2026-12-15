@@ -265,7 +265,6 @@ class BaseLaserhead:
             "printingtime": 0,
             "exposureperline": 1,
             "singlefacet": False,
-            "apply_laser_offset": True,
             "laserpower": 130,
             "filename": "no file name",
             "workspace_origin": [0.0, 0.0, 0.0],
@@ -1195,30 +1194,27 @@ class BaseLaserhead:
                     await self.home_axes([1, 1, 0])
                 else:
                     logger.info("Skipping homing before print per operator settings.")
-                # Deciding start position
+                # Deciding start position (always Laser Work Zero)
+                offset_x, offset_y, offset_z = self.get_laser_offset()
                 custom_origin = cfg_print["workspace_origin"]
                 if cfg_print["use_custom_start"] and custom_origin is not None:
                     logger.info(
-                        f"Overriding workspace origin to custom MPOS: {custom_origin}"
+                        f"Overriding Laser Work Zero to custom MPOS: {custom_origin[:2]}"
                     )
-                    self._work_offset = np.array(custom_origin, dtype=NP_FLOAT)
+                    self._work_offset[0] = float(custom_origin[0]) + offset_x
+                    self._work_offset[1] = float(custom_origin[1]) + offset_y
                     self._save_position()
 
-                start_x, start_y = 0.0, 0.0
+                start_x = -offset_x
+                start_y = -offset_y
                 current_wpos_z = float(self.wpos[2])
                 start_z = current_wpos_z
-                if cfg_print.get("apply_laser_offset", False):
-                    offset_x, offset_y, offset_z = self.get_laser_offset()
-                    start_x = -offset_x
-                    start_y = -offset_y
-                    if float(self._work_offset[2]) != 0.0 or offset_z != 0.0:
-                        start_z = -offset_z
-                    logger.info(
-                        f"Applying laser tool offset ({offset_x}, {offset_y}, {offset_z}) mm: "
-                        f"moving to WPOS ({start_x}, {start_y}, {start_z})."
-                    )
-                else:
-                    logger.info("Moving to workspace origin (WPOS 0, 0).")
+                if float(self._work_offset[2]) != 0.0 or offset_z != 0.0:
+                    start_z = -offset_z
+                logger.info(
+                    f"Moving laser head to Laser Zero (tool offset ({offset_x}, {offset_y}, {offset_z}) mm -> "
+                    f"WPOS ({start_x}, {start_y}, {start_z}))."
+                )
                 try:
                     await self.gotopoint(
                         [start_x, start_y, start_z],
@@ -1265,110 +1261,158 @@ class BaseLaserhead:
                 axis_idx = ["x", "y", "z"].index(scan_axis)
                 steps_per_mm = self.cfg.motor_cfg["steps_mm"][scan_axis]
                 mm_per_file_line = (1.0 / file_exposures) / steps_per_mm
+                bytes_per_word = Spi.command_bytes + Spi.word_bytes
+                fifo_margin_words = int(
+                    getattr(self.cfg.hdl_cfg, "fifo_margin_words", 600)
+                )
+                max_chunk_bytes = max(1, fifo_margin_words // 2) * bytes_per_word
+                cur_lane = 0
+                cur_facet = 0
                 cancelled = False
 
-                for lane in range(lanes):
-                    if await self.handle_pausing_and_stopping():
-                        await self.write_line([])
-                        break
-                    self.state["job"]["currentline"] = int(lane * facets_lane)
-                    self.state["job"]["printingtime"] = round(time() - start_time)
-                    await self.notify_listeners()
-                    logger.info(f"Exposing lane {lane + 1} from {lanes}.")
-                    if lane > 0:
-                        logger.info("Moving in y-direction for next lane.")
-                        await self.gotopoint(
-                            [0, lane_width, 0], absolute=False, check_sensors=False
-                        )
-                    lane_start_x = float(self._position[axis_idx])
-                    direction_sign = 1 if (lane % 2 == 0) else -1
-                    if lane % 2 == 1:
-                        logger.info("Start exposing backward lane.")
-                    else:
-                        logger.info("Start exposing forward lane.")
-
-                    if repeat_factor == 1:
-                        lines_chunk = self.cfg.hdl_cfg.lines_chunk
-                        for facet in range(0, facets_lane, lines_chunk):
-                            if facet % 1000 == 0:
-                                self._position[axis_idx] = lane_start_x + (
-                                    direction_sign * facet * mm_per_file_line
-                                )
-                                self._save_position()
-                                self.state["job"]["currentline"] = (
-                                    int(lane * facets_lane) + facet
-                                )
-                                self.state["job"]["printingtime"] = round(
-                                    time() - start_time
-                                )
-                                await self.notify_listeners()
-                                if await self.handle_pausing_and_stopping():
-                                    await self.set_error("Print job cancelled by user.")
-                                    await self.write_line([])
-                                    cancelled = True
-                                    break
-                            last_facet = min(facet + lines_chunk, facets_lane)
-                            to_read = last_facet - facet
-                            line_data = bytearray()
-                            for _ in range(to_read):
-                                pkt = self._read_scanline_packet(d)
-                                if not pkt:
-                                    break
-                                line_data.extend(pkt)
-                            if line_data:
-                                await self.send_command(
-                                    line_data,
-                                    timeout=True,
-                                )
-                    else:
-                        for facet in range(facets_lane):
-                            if facet % 1000 == 0:
-                                self._position[axis_idx] = lane_start_x + (
-                                    direction_sign * facet * mm_per_file_line
-                                )
-                                self._save_position()
-                                self.state["job"]["currentline"] = (
-                                    int(lane * facets_lane) + facet
-                                )
-                                self.state["job"]["printingtime"] = round(
-                                    time() - start_time
-                                )
-                                await self.notify_listeners()
-                                if await self.handle_pausing_and_stopping():
-                                    await self.set_error("Print job cancelled by user.")
-                                    await self.write_line([])
-                                    cancelled = True
-                                    break
-                            direction = 0 if (lane % 2 == 1) else 1
-                            line_pkt = self._read_scanline_packet(
-                                d,
-                                half_period=exposure_half_period,
-                                direction=direction,
+                try:
+                    for lane in range(lanes):
+                        cur_lane = lane + 1
+                        cur_facet = 0
+                        if await self.handle_pausing_and_stopping():
+                            await self.write_line([])
+                            break
+                        self.state["job"]["currentline"] = int(lane * facets_lane)
+                        self.state["job"]["printingtime"] = round(time() - start_time)
+                        await self.notify_listeners()
+                        logger.info(f"Exposing lane {lane + 1} from {lanes}.")
+                        if lane > 0:
+                            logger.info("Moving in y-direction for next lane.")
+                            await self.gotopoint(
+                                [0, lane_width, 0], absolute=False, check_sensors=False
                             )
-                            if line_pkt:
-                                await self.send_command(
-                                    line_pkt * repeat_factor,
-                                    timeout=True,
+                        lane_start_x = float(self._position[axis_idx])
+                        direction_sign = 1 if (lane % 2 == 0) else -1
+                        if lane % 2 == 1:
+                            logger.info("Start exposing backward lane.")
+                        else:
+                            logger.info("Start exposing forward lane.")
+
+                        if repeat_factor == 1:
+                            lines_chunk = self.cfg.hdl_cfg.lines_chunk
+                            for facet in range(0, facets_lane, lines_chunk):
+                                cur_facet = facet
+                                if facet % 1000 == 0:
+                                    self._position[axis_idx] = lane_start_x + (
+                                        direction_sign * facet * mm_per_file_line
+                                    )
+                                    self._save_position()
+                                    self.state["job"]["currentline"] = (
+                                        int(lane * facets_lane) + facet
+                                    )
+                                    self.state["job"]["printingtime"] = round(
+                                        time() - start_time
+                                    )
+                                    await self.notify_listeners()
+                                    if await self.handle_pausing_and_stopping():
+                                        await self.set_error(
+                                            "Print job cancelled by user."
+                                        )
+                                        await self.write_line([])
+                                        cancelled = True
+                                        break
+                                last_facet = min(facet + lines_chunk, facets_lane)
+                                to_read = last_facet - facet
+                                line_data = bytearray()
+                                for _ in range(to_read):
+                                    pkt = self._read_scanline_packet(d)
+                                    if not pkt:
+                                        break
+                                    if (
+                                        line_data
+                                        and len(line_data) + len(pkt) > max_chunk_bytes
+                                    ):
+                                        await self.send_command(
+                                            line_data,
+                                            timeout=True,
+                                        )
+                                        line_data = bytearray()
+                                    line_data.extend(pkt)
+                                if line_data:
+                                    await self.send_command(
+                                        line_data,
+                                        timeout=True,
+                                    )
+                        else:
+                            for facet in range(facets_lane):
+                                cur_facet = facet
+                                if facet % 1000 == 0:
+                                    self._position[axis_idx] = lane_start_x + (
+                                        direction_sign * facet * mm_per_file_line
+                                    )
+                                    self._save_position()
+                                    self.state["job"]["currentline"] = (
+                                        int(lane * facets_lane) + facet
+                                    )
+                                    self.state["job"]["printingtime"] = round(
+                                        time() - start_time
+                                    )
+                                    await self.notify_listeners()
+                                    if await self.handle_pausing_and_stopping():
+                                        await self.set_error(
+                                            "Print job cancelled by user."
+                                        )
+                                        await self.write_line([])
+                                        cancelled = True
+                                        break
+                                direction = 0 if (lane % 2 == 1) else 1
+                                line_pkt = self._read_scanline_packet(
+                                    d,
+                                    half_period=exposure_half_period,
+                                    direction=direction,
                                 )
-                    if cancelled:
-                        break
-                    self._position[axis_idx] = lane_start_x + (
-                        direction_sign * facets_lane * mm_per_file_line
-                    )
-                    self._save_position()
-                    await self.write_line([])
+                                if line_pkt:
+                                    if len(line_pkt) * repeat_factor <= max_chunk_bytes:
+                                        await self.send_command(
+                                            line_pkt * repeat_factor,
+                                            timeout=True,
+                                        )
+                                    else:
+                                        for _ in range(repeat_factor):
+                                            await self.send_command(
+                                                line_pkt,
+                                                timeout=True,
+                                            )
+                        if cancelled:
+                            break
+                        self._position[axis_idx] = lane_start_x + (
+                            direction_sign * facets_lane * mm_per_file_line
+                        )
+                        self._save_position()
+                        await self.write_line([])
+                except Exception as e:
+                    fpga_info = None
+                    try:
+                        fpga_info = await self.fpga_state
+                    except Exception:  # noqa: BLE001, S110
+                        pass
+                    try:
+                        await self.synchronize(False)
+                    except Exception:  # noqa: BLE001, S110
+                        pass
+                    self.enable_steppers = False
+                    self.state["printing"] = False
+                    if isinstance(e, asyncio.TimeoutError):
+                        raise RuntimeError(
+                            f"FPGA FIFO timeout on lane {cur_lane}/{lanes}, "
+                            f"facet {cur_facet}/{facets_lane} "
+                            f"(mem_full={getattr(self, 'mem_full', None)}, fpga_state={fpga_info})"
+                        ) from e
+                    raise
 
         # disable scanhead
         await self.notify_listeners()
         logger.info("Waiting for stopline to execute.")
         await self.wait_fifo_empty()
         await self.synchronize(False)
-        if cfg_print.get("apply_laser_offset", False):
-            logger.info(
-                f"Returning laser head to Laser Zero (WPOS {start_x}, {start_y})."
-            )
-        else:
-            logger.info("Returning laser head to workspace origin (WPOS 0, 0).")
+        logger.info(
+            f"Returning laser head to Laser Zero (WPOS {start_x}, {start_y})."
+        )
         current_wpos_z = float(self.wpos[2])
         await self.gotopoint(
             [start_x, start_y, current_wpos_z],

@@ -30,7 +30,7 @@ from .calibration import (
     update_custom_facets,
 )
 
-# Initialize laserhead (ESP32Host I2C0 on pins 17/18) before camera so esp32-camera SCCB keeps I2C0.
+# Initialize laserhead (ESP32Host I2C0 on pins 17/18) before camera so CameraController shares I2C0 via SCCB_Use_Port(0).
 from .constants import CONFIG, CONFIG_FILE, NVS_FILE, update_config
 from .laserhead import laserhead
 from .camera import camera
@@ -139,7 +139,7 @@ class DeviceState:
         """
         self.laserhead_update()
         try:
-            files = os.listdir(CONFIG["webserver"]["job_folder"])
+            files = sorted(os.listdir(CONFIG["webserver"]["job_folder"]))
         except OSError:
             files = []
 
@@ -335,7 +335,8 @@ async def upload(request, session):
         return {"error": "Upload failed", "details": str(e)}, 500
 
     devicestate.update()
-    return {"success": "upload succeeded"}, 200
+    await laserhead.notify_listeners()
+    return {"success": "upload succeeded", "files": devicestate.data["files"]}, 200
 
 
 @app.post("/deletefile")
@@ -368,10 +369,11 @@ async def delete_file(request, session):
             # Error 2 usually means No Such File
             return {"error": "File not found"}, 404
 
-        # Updates the file list for other connected clients)
+        # Updates the file list for all connected clients
         devicestate.update()
+        await laserhead.notify_listeners()
 
-        return {"success": "File deleted"}, 200
+        return {"success": "File deleted", "files": devicestate.data["files"]}, 200
 
     except Exception as e:  # noqa: BLE001, capture everything just to be safe
         logger.error(f"Delete failed: {e}")
@@ -665,9 +667,6 @@ async def print_control(request, session):
             cfg_print["exposureperline"] = int(data["exposureperline"])
             cfg_print["singlefacet"] = bool(data["singlefacet"])
             cfg_print["lanewidth_correction"] = float(data["lanewidth_correction"])
-            cfg_print["apply_laser_offset"] = bool(
-                data.get("apply_laser_offset", False)
-            )
 
         # Shared settings
         cfg_print["workspace_origin"] = data["workspace_origin"]
@@ -684,8 +683,14 @@ async def print_control(request, session):
                 else:
                     await laserhead.print_loop(filename)
             except Exception as e:  # noqa: BLE001, just for certainty
-                logger.error(f"Print job failed with exception: {e}")
-                await laserhead.set_error(str(e))
+                err_detail = str(e).strip()
+                err_msg = (
+                    f"{type(e).__name__}: {err_detail}"
+                    if err_detail
+                    else type(e).__name__
+                )
+                logger.error(f"Print job failed with exception: {err_msg}")
+                await laserhead.set_error(err_msg)
                 await laserhead.notify_listeners()
             finally:
                 devicestate.laserhead_update()
@@ -1089,6 +1094,11 @@ async def save_settings(request, session):
     await laserhead.notify_listeners()
 
     logger.info("Configuration updated successfully.")
+    if laserhead.state.get("estop", False):
+        return {
+            "status": "success",
+            "message": "Settings saved. Motor driver settings will be applied after UNLOCK.",
+        }
     return {"status": "success", "message": "Settings saved"}
 
 

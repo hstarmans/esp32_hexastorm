@@ -62,26 +62,41 @@ class Laserhead(ESP32Host, BaseLaserhead):
 
     def apply_motor_settings(self):
         """Explicitly push config.json settings directly to the TMC drivers."""
+        super().apply_motor_settings()
+
+        if getattr(self, "_state", {}).get("estop", False):
+            logger.warning(
+                "Machine is in E-Stop; skipping TMC2209 UART update until UNLOCK."
+            )
+            return
+
         motors_config = constants.CONFIG["motors"]
 
         # Extract metadata from the block
-        non_tmc_keys = set(motors_config["non_tmc_keys"])
-        motor_globals = motors_config["motor_globals"]
+        non_tmc_keys = set(motors_config.get("non_tmc_keys", []))
+        motor_globals = motors_config.get("motor_globals", {})
 
         # set values on TMC2209
         for ax_name, tmc in self.steppers.items():
-            # 1. Apply global fallbacks first
-            for key, value in motor_globals.items():
-                if key not in non_tmc_keys:
-                    setattr(tmc, key, value)
+            try:
+                tmc_uart = getattr(tmc, "tmc_uart", None)
+                if tmc_uart is not None and hasattr(tmc_uart, "flushSerialBuffer"):
+                    tmc_uart.flushSerialBuffer()
 
-            # 2. Apply axis-specific overrides (ensure it's actually an axis dictionary)
-            if ax_name in motors_config and isinstance(motors_config[ax_name], dict):
-                for key, value in motors_config[ax_name].items():
+                # 1. Apply global fallbacks first
+                for key, value in motor_globals.items():
                     if key not in non_tmc_keys:
                         setattr(tmc, key, value)
 
-        super().apply_motor_settings()
+                # 2. Apply axis-specific overrides (ensure it's actually an axis dictionary)
+                if ax_name in motors_config and isinstance(motors_config[ax_name], dict):
+                    for key, value in motors_config[ax_name].items():
+                        if key not in non_tmc_keys:
+                            setattr(tmc, key, value)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    f"Failed to apply TMC2209 settings for axis {ax_name}: {e}"
+                )
 
     async def enable_comp(
         self,
@@ -179,9 +194,13 @@ class Laserhead(ESP32Host, BaseLaserhead):
         except Exception as e:  # noqa: BLE001
             logger.error(f"Error during hardware reset: {e}")
         await super().reset_estop()
+        try:
+            self.apply_motor_settings()
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"Error applying motor settings after E-Stop reset: {e}")
 
     async def home_axes(self, axes, speed=None, displacement=200, pull_off=10):
-        if self.state.get("estop", False):
+        if getattr(self, "_state", {}).get("estop", False):
             raise ValueError("Machine is locked in E-STOP state! Reset machine first.")
         logger.info(f"Homing axes {axes}.")
 
@@ -198,7 +217,10 @@ class Laserhead(ESP32Host, BaseLaserhead):
             )
         finally:
             for tmc in self.steppers.values():
-                tmc.spread_cycle = True
+                try:
+                    tmc.spread_cycle = True
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(f"Failed to restore spread_cycle after homing: {e}")
 
         self._save_position()
         await self.notify_listeners()

@@ -5,7 +5,6 @@
         "exposureperline": 4,
         "lanewidth_correction": 0.4,
         "singlefacet": false,
-        "apply_laser_offset": true,
         "home_before_print": false,
         "use_custom_start": false,
         "workspace_origin": [
@@ -105,7 +104,7 @@
             "max_mm": 200.0,
             "microstep_resolution": 2,
             "current": 600,
-            "stallguard_threshold": 80,
+            "stallguard_threshold": 120,
             "coolstep_threshold": 2500,
             "direction_inverted": false
         },

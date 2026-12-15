@@ -223,8 +223,8 @@ def test_execute_gcode_custom_origin_and_error_handling(tmp_path, monkeypatch):
     assert not laserhead.state["printing"]
 
 
-def test_apply_laser_offset_print_loop_and_webapp(tmp_path, monkeypatch):
-    """Verify apply_laser_offset moves laser to WPOS (-offset_x, -offset_y) and webapp persists flag."""
+def test_laser_print_loop_always_uses_laser_zero_and_webapp(tmp_path, monkeypatch):
+    """Verify print_loop always moves laser to Laser Zero (-offset_x, -offset_y) and supports custom MPOS."""
     # Minimal valid zlib-compressed .pat header with 0 lanes
     pat_file = tmp_path / "pcb_e1_nocor.pat"
     pat_file.write_bytes(zlib.compress(struct.pack("<fII", 5.6, 4, 0)))
@@ -255,20 +255,22 @@ def test_apply_laser_offset_print_loop_and_webapp(tmp_path, monkeypatch):
     monkeypatch.setattr(laserhead, "gotopoint", fast_gotopoint)
     monkeypatch.setattr(base_mod.asyncio, "sleep", noop_sleep)
 
-    # Disabled: starts and finishes at WPOS (0, 0)
+    # Even if an older config.json still has apply_laser_offset=False, laser jobs must use Laser Zero
     constants.CONFIG["defaultprint"]["apply_laser_offset"] = False
-    asyncio.run(laserhead.print_loop("pcb_e1_nocor.pat"))
-    assert moves[0][:2] == pytest.approx([0.0, 0.0])
-    assert moves[-1][:2] == pytest.approx([0.0, 0.0])
-
-    # Enabled with laser offset (-10, -10) relative to spindle -> starts and finishes at WPOS (+10, +10)
-    moves.clear()
-    constants.CONFIG["defaultprint"]["apply_laser_offset"] = True
     asyncio.run(laserhead.print_loop("pcb_e1_nocor.pat"))
     assert moves[0][:2] == pytest.approx([10.0, 10.0])
     assert moves[-1][:2] == pytest.approx([10.0, 10.0])
 
-    # Verify /print/control endpoint forwards/persists apply_laser_offset cleanly
+    # use_custom_start places the laser directly at custom MPOS (X, Y) regardless of laser offset
+    moves.clear()
+    constants.CONFIG["defaultprint"]["use_custom_start"] = True
+    constants.CONFIG["defaultprint"]["workspace_origin"] = [25.0, 30.0, 0.0]
+    asyncio.run(laserhead.print_loop("pcb_e1_nocor.pat"))
+    assert laserhead.mpos[:2] == pytest.approx([25.0, 30.0])
+    assert laserhead.laser_wpos[:2] == pytest.approx([0.0, 0.0])
+    constants.CONFIG["defaultprint"]["use_custom_start"] = False
+
+    # Verify /print/control endpoint starts laser jobs cleanly without apply_laser_offset
     async def run_endpoint():
         monkeypatch.setattr(laserhead, "print_loop", lambda _f: asyncio.sleep(0))
         client = TestClient(webapp.app)
@@ -286,7 +288,6 @@ def test_apply_laser_offset_print_loop_and_webapp(tmp_path, monkeypatch):
                     "laserpower": 120,
                     "exposureperline": 1,
                     "singlefacet": False,
-                    "apply_laser_offset": True,
                     "lanewidth_correction": 0.0,
                     "workspace_origin": [0, 0, 0],
                     "home_before_print": False,
@@ -296,7 +297,6 @@ def test_apply_laser_offset_print_loop_and_webapp(tmp_path, monkeypatch):
             headers={"Content-Type": "application/json"},
         )
         assert res.status_code == 200
-        assert constants.CONFIG["defaultprint"]["apply_laser_offset"] is True
 
     asyncio.run(run_endpoint())
 
@@ -312,7 +312,6 @@ def test_laser_only_zero_and_print_loop_avoids_soft_limits(tmp_path, monkeypatch
     }
     constants.CONFIG["defaultprint"]["home_before_print"] = False
     constants.CONFIG["defaultprint"]["use_custom_start"] = False
-    constants.CONFIG["defaultprint"]["apply_laser_offset"] = True
 
     laserhead._position[:] = [5.0, 5.0, 15.0]
     asyncio.run(laserhead.set_workspace_zero([1, 1, 1], tool="laser"))
