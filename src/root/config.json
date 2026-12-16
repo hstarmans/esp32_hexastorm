@@ -3,7 +3,7 @@
     "defaultprint": {
         "laserpower": 130,
         "exposureperline": 4,
-        "lanewidth_correction": 0.4,
+        "lanewidth_correction": 0.0,
         "singlefacet": false,
         "home_before_print": false,
         "use_custom_start": false,
@@ -78,8 +78,8 @@
             "current": 400
         },
         "non_tmc_keys": [
-            "steps_mm", 
-            "homing_dir", 
+            "steps_mm",
+            "homing_dir",
             "offset_mm",
             "min_mm",
             "max_mm"
@@ -132,9 +132,9 @@
     },
     "calibration": {
         "camera_position": [
-            90.0,
+            264.0,
             0.0,
-            10.0
+            -28.0
         ],
         "camera_position_axes": [
             true,
@@ -152,6 +152,13 @@
             "calibrated": false
         },
         "facets": {},
+        "lanes": {
+            "scan_scale": 1.0,
+            "step_scale": 1.0,
+            "seam_offset_mm": 0.0,
+            "bidir_v_offset_mm": 0.0,
+            "tilt_deg": 90.0
+        },
         "last_report": null,
         "apply_correction": true
     }

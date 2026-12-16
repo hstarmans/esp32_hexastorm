@@ -33,6 +33,7 @@ from .calibration import (
 # Initialize laserhead (ESP32Host I2C0 on pins 17/18) before camera so CameraController shares I2C0 via SCCB_Use_Port(0).
 from .constants import CONFIG, CONFIG_FILE, NVS_FILE, update_config
 from .laserhead import laserhead
+from .laserhead.base import _parse_job_suffix, read_pat_info
 from .camera import camera
 
 logger = logging.getLogger(__name__)
@@ -91,6 +92,17 @@ def pass_to_sha(password):
     return binascii.hexlify(h.digest()).decode()
 
 
+def _default_lanes() -> dict:
+    """Return default lane/scale calibration values."""
+    return {
+        "scan_scale": 1.0,
+        "step_scale": 1.0,
+        "seam_offset_mm": 0.0,
+        "bidir_v_offset_mm": 0.0,
+        "tilt_deg": 90.0,
+    }
+
+
 def _get_camera_position_axes():
     """Return active axis mask [x, y, z] for camera moves (default: X & Z active)."""
     raw = CONFIG.get("calibration", {}).get("camera_position_axes")
@@ -144,6 +156,11 @@ class DeviceState:
             files = []
 
         calib_dict = dict(CONFIG["calibration"])
+        lanes_raw = calib_dict.get("lanes")
+        merged_lanes = _default_lanes()
+        if isinstance(lanes_raw, dict):
+            merged_lanes.update(lanes_raw)
+        calib_dict["lanes"] = merged_lanes
         calib_dict.setdefault(
             "camera_frame",
             {
@@ -378,6 +395,101 @@ async def delete_file(request, session):
     except Exception as e:  # noqa: BLE001, capture everything just to be safe
         logger.error(f"Delete failed: {e}")
         return {"error": "Server error processing delete"}, 500
+
+
+def _resolve_existing_job_file(filename):
+    """Validate a job filename against traversal and return its full path if present."""
+    if not filename or "/" in filename or "\\" in filename or ".." in filename:
+        return None
+    filepath = laserhead.get_job_path(filename)
+    try:
+        os.stat(filepath)
+    except OSError:
+        return ""
+    return filepath
+
+
+@app.get("/api/files/meta")
+@with_session
+async def get_job_file_meta(request, session):
+    """Return embedded HXP2 metadata + preview availability (or legacy suffix fallback)."""
+    filename = request.args.get("file", "")
+    filepath = _resolve_existing_job_file(filename)
+    if filepath is None:
+        return {"error": "Invalid filename"}, 400
+    if filepath == "":
+        return {"error": "File not found"}, 404
+
+    lower = filename.lower()
+    if lower.endswith((".gcode", ".nc", ".tap")):
+        return {
+            "filename": filename,
+            "type": "gcode",
+            "format": "gcode",
+            "has_preview": False,
+            "meta": None,
+        }
+
+    try:
+        meta, _png_off, png_len, _pay_off = read_pat_info(filepath)
+    except (OSError, ValueError) as exc:
+        logger.warning(f"Failed reading HXP2 header from {filename}: {exc}")
+        meta = None
+        png_len = 0
+
+    if meta is not None:
+        return {
+            "filename": filename,
+            "type": "pat",
+            "format": "hxp2",
+            "has_preview": png_len > 0,
+            "meta": meta,
+        }
+
+    file_exp, opt_cor = _parse_job_suffix(filename)
+    return {
+        "filename": filename,
+        "type": "pat",
+        "format": "legacy",
+        "has_preview": False,
+        "meta": {
+            "exposures": file_exp if file_exp is not None else 1,
+            "facet_correction": opt_cor is True,
+            "lane_correction": False,
+            "tagged": file_exp is not None,
+        },
+    }
+
+
+@app.get("/api/files/preview")
+@with_session
+async def get_job_file_preview(request, session):
+    """Serve the embedded PNG thumbnail directly from an HXP2 ``.pat`` job file."""
+    filename = request.args.get("file", "")
+    filepath = _resolve_existing_job_file(filename)
+    if filepath is None:
+        return {"error": "Invalid filename"}, 400
+    if filepath == "":
+        return {"error": "File not found"}, 404
+
+    try:
+        meta, png_off, png_len, _pay_off = read_pat_info(filepath)
+    except (OSError, ValueError):
+        meta = None
+        png_off = 0
+        png_len = 0
+
+    if meta is None or png_len <= 0:
+        return {"error": "No preview available"}, 404
+
+    with open(filepath, "rb") as f:  # noqa: ASYNC230, fine in micropython
+        f.seek(png_off)
+        png_bytes = f.read(png_len)
+
+    return Response(
+        body=png_bytes,
+        headers={"Content-Type": "image/png", "Cache-Control": "no-store"},
+    )
 
 
 @app.get("/logout")
@@ -666,7 +778,8 @@ async def print_control(request, session):
             cfg_print["laserpower"] = int(data["laserpower"])
             cfg_print["exposureperline"] = int(data["exposureperline"])
             cfg_print["singlefacet"] = bool(data["singlefacet"])
-            cfg_print["lanewidth_correction"] = float(data["lanewidth_correction"])
+            if "lanewidth_correction" in data:
+                cfg_print["lanewidth_correction"] = float(data["lanewidth_correction"])
 
         # Shared settings
         cfg_print["workspace_origin"] = data["workspace_origin"]
@@ -1039,12 +1152,18 @@ async def get_settings(request, session):
     """
     Exposes the active machine, network, and tool settings to the frontend.
     """
+    calib = dict(CONFIG["calibration"])
+    lanes_raw = calib.get("lanes")
+    merged_lanes = _default_lanes()
+    if isinstance(lanes_raw, dict):
+        merged_lanes.update(lanes_raw)
+    calib["lanes"] = merged_lanes
     return {
         "wifi_login": CONFIG["wifi_login"],
         "motors": CONFIG["motors"],
         "tools": _get_normalized_tools(),
         "defaultprint": CONFIG["defaultprint"],
-        "calibration": CONFIG["calibration"],
+        "calibration": calib,
     }
 
 

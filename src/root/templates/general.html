@@ -58,7 +58,6 @@
             laserPower = {{ state['job']['laserpower'] }};
             exposure = {{ state['job']['exposureperline'] }};
             singleFacet = {{ 'true' if state['job']['singlefacet'] else 'false' }};
-            laneWidthCorrection = {{ state['job']['lanewidth_correction'] }};
             posX = {{ state['job']['workspace_origin'][0] }};
             posY = {{ state['job']['workspace_origin'][1] }};
             posZ = {{ state['job']['workspace_origin'][2] }};
@@ -73,8 +72,16 @@
 
             <div class="modal-body">
                 <form>
-                    <div class="mb-4">
-                        <label for="printjobfilename" class="form-label text-muted small">Select File</label>
+                    <div class="mb-3">
+                        <div class="d-flex justify-content-between align-items-center mb-1">
+                            <label for="printjobfilename" class="form-label text-muted small mb-0">Select File</label>
+                            <span class="badge font-monospace"
+                                :class="jobMode === 'cnc' ? 'bg-warning text-dark' : 'bg-primary'"
+                                x-show="selectedFile">
+                                <i class="bi me-1" :class="jobMode === 'cnc' ? 'bi-tools' : 'bi-brightness-high'"></i>
+                                <span x-text="jobMode === 'cnc' ? 'CNC Milling' : 'Laser Exposure'"></span>
+                            </span>
+                        </div>
                         <select id="printjobfilename" class="form-select bg-black text-light border-secondary"
                             x-model="selectedFile" x-ref="fileSelect">
                             <template x-for="file in $store.machine.files" :key="file">
@@ -83,66 +90,66 @@
                         </select>
                     </div>
 
-                    <div class="mb-4">
-                        <label class="form-label text-muted small">Job Type</label>
-                        <div class="btn-group w-100" role="group">
-                            <input type="radio" class="btn-check" name="jobmode" id="modelaser" value="laser"
-                                x-model="jobMode">
-                            <label class="btn btn-outline-primary border-secondary" for="modelaser">
-                                <i class="bi bi-brightness-high"></i> Laser Exposure
-                            </label>
-
-                            <input type="radio" class="btn-check" name="jobmode" id="modecnc" value="cnc"
-                                x-model="jobMode">
-                            <label class="btn btn-outline-warning border-secondary" for="modecnc">
-                                <i class="bi bi-tools"></i> CNC Milling
-                            </label>
-                        </div>
-                    </div>
-
                     <div x-show="jobMode === 'laser'" x-transition x-cloak>
-                        <div x-show="!canEditAdvancedSettings"
-                            class="alert alert-dark border-secondary small py-2 mb-3 text-warning">
-                            <i class="bi bi-lock-fill me-1"></i> Exposure count and single facet options are locked for
-                            pre-configured files. Custom exposures and single facet mode require a raw file ending in
-                            <code>_e1_nocor</code> (e.g. <code>pattern_e1_nocor.pat</code>).
+                        <!-- File Preview & Baked Correction Metadata -->
+                        <div class="p-2 mb-3 bg-black rounded border border-secondary small">
+                            <template x-if="hasPreview">
+                                <div class="text-center mb-2 p-1 bg-dark rounded border border-secondary">
+                                    <a :href="previewUrl" target="_blank" rel="noopener" title="Open full preview PNG">
+                                        <img :src="previewUrl" alt="Pattern preview"
+                                            class="img-fluid rounded"
+                                            style="max-height: 170px; object-fit: contain;">
+                                    </a>
+                                </div>
+                            </template>
+
+                            <div class="d-flex justify-content-between align-items-center flex-wrap gap-2">
+                                <span class="text-secondary">
+                                    File Metadata
+                                    <span x-show="fileDimensionSummary" class="font-monospace text-light ms-1"
+                                        x-text="'(' + fileDimensionSummary + ')'"></span>
+                                </span>
+                                <div class="d-flex align-items-center gap-1 flex-wrap">
+                                    <span class="badge bg-secondary font-monospace"
+                                        x-text="(fileExposures || 1) + 'x'"></span>
+                                    <span class="badge font-monospace"
+                                        :class="facetCorrectionOn ? 'bg-success' : 'bg-warning text-dark'"
+                                        x-text="'Facets: ' + (facetCorrectionOn ? 'ON' : 'OFF')"></span>
+                                    <span class="badge font-monospace"
+                                        :class="laneCorrectionOn ? 'bg-success' : 'bg-secondary'"
+                                        x-text="'Lanes: ' + (laneCorrectionOn ? 'ON' : 'OFF')"></span>
+                                </div>
+                            </div>
+
+                            <div x-show="fileFacetSummary" class="text-info font-monospace mt-1"
+                                style="font-size: 0.72rem;" x-text="'Facets: ' + fileFacetSummary"></div>
+                            <div x-show="fileLaneSummary" class="text-info font-monospace mt-1"
+                                style="font-size: 0.72rem;" x-text="'Lanes: ' + fileLaneSummary"></div>
+
+                            <div x-show="fileCorrectionStatus === 'uncorrected'" class="text-warning mt-1" style="font-size: 0.76rem;">
+                                <i class="bi bi-exclamation-triangle-fill me-1"></i>
+                                Uncorrected file (no facet or lane offsets baked in). Multiple exposures &amp; single-facet mode enabled.
+                            </div>
                         </div>
 
                         <div class="row g-3 mb-3">
-                            <div class="col-4">
+                            <div :class="canEditAdvancedSettings ? 'col-6' : 'col-12'">
                                 <label for="laserpower" class="form-label text-muted small">Laser Power (PWM)</label>
                                 <input id="laserpower" class="form-control bg-black text-light border-secondary"
                                     type="number" x-model="laserPower" min="50" max="150" />
                             </div>
-                            <div class="col-4">
-                                <label for="exposureperline" class="form-label text-muted small">
-                                    Exposure/Line
-                                    <span x-show="!canEditAdvancedSettings"
-                                        class="text-warning small ms-1">(Locked)</span>
-                                </label>
+                            <div class="col-6" x-show="canEditAdvancedSettings" x-cloak>
+                                <label for="exposureperline" class="form-label text-muted small">Exposure/Line</label>
                                 <input id="exposureperline" class="form-control bg-black text-light border-secondary"
-                                    type="number" x-model="exposure" min="1" max="8"
-                                    :disabled="!canEditAdvancedSettings" />
-                            </div>
-                            <div class="col-4">
-                                <label for="lanewidthcorrection" class="form-label text-muted small"
-                                    title="Physical seam alignment correction between adjacent lanes (ideally 0 mm)">
-                                    Seam Adj. (mm)
-                                    <i class="bi bi-info-circle ms-1 text-info" style="font-size: 0.85em;"
-                                        title="Seam alignment correction between adjacent optical lanes. Ideally 0 mm."></i>
-                                </label>
-                                <input id="lanewidthcorrection"
-                                    class="form-control bg-black text-light border-secondary" type="number" step="0.01"
-                                    x-model.number="laneWidthCorrection" />
+                                    type="number" x-model="exposure" min="1" max="8" />
                             </div>
                         </div>
 
-                        <div class="form-check form-switch mb-3">
+                        <div class="form-check form-switch mb-3" x-show="canEditAdvancedSettings" x-cloak>
                             <input class="form-check-input" type="checkbox" role="switch" id="singlefacet"
-                                x-model="singleFacet" :disabled="!canEditAdvancedSettings">
+                                x-model="singleFacet">
                             <label class="form-check-label text-light" for="singlefacet">
                                 Use single facet per rotation
-                                <span x-show="!canEditAdvancedSettings" class="text-warning small ms-1">(Locked)</span>
                             </label>
                         </div>
                     </div>

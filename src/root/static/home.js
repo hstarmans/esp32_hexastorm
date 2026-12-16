@@ -27,11 +27,23 @@
  */
 
 /**
+ * @typedef {Object} LaneCalibration
+ * @property {number} scan_scale
+ * @property {number} step_scale
+ * @property {number} seam_offset_mm
+ * @property {number} bidir_v_offset_mm
+ * @property {number} tilt_deg
+ */
+
+/**
  * @typedef {Object} Calibration
  * @property {number[]} [camera_position] - Camera target position [x, y, z]
  * @property {boolean[]} [camera_position_axes] - Active axes mask [x, y, z] for camera moves
  * @property {number} [camera_exposure_ms] - Camera exposure time in ms
  * @property {number} [alignment_laser_power] - Optional alignment laser power
+ * @property {Record<string, {scan: number, orth: number}>} [facets] - Per-facet offsets in mm
+ * @property {LaneCalibration} [lanes] - Lane and scale calibration values
+ * @property {any} [last_report] - Last verified camera calibration report
  */
 
 /**
@@ -905,11 +917,63 @@ document.addEventListener("alpine:init", () => {
         posY: 0,
         posZ: 0,
         singleFacet: false,
-        laneWidthCorrection: 0,
         isStarting: false,
         homeBeforePrint: false,
         useCustomStart: false,
         canEditAdvancedSettings: true,
+        /** @type {'corrected' | 'uncorrected' | 'unknown'} */
+        fileCorrectionStatus: 'unknown',
+        /** @type {number | null} */
+        fileExposures: null,
+        /** @type {any} */
+        fileMeta: null,
+        hasPreview: false,
+        previewUrl: '',
+
+        get facetCorrectionOn() {
+            if (this.fileMeta && 'facet_correction' in this.fileMeta) {
+                return Boolean(this.fileMeta.facet_correction);
+            }
+            return this.fileCorrectionStatus === 'corrected';
+        },
+
+        get laneCorrectionOn() {
+            return Boolean(this.fileMeta?.lane_correction);
+        },
+
+        get fileDimensionSummary() {
+            const w = Number(this.fileMeta?.width_mm);
+            const h = Number(this.fileMeta?.height_mm);
+            const lanes = Number(this.fileMeta?.lanes);
+            if (!(w > 0 && h > 0)) return '';
+            const base = w.toFixed(1) + ' × ' + h.toFixed(1) + ' mm';
+            return lanes > 0 ? (base + ' · ' + lanes + ' lanes') : base;
+        },
+
+        get fileFacetSummary() {
+            const facets = this.fileMeta?.facets;
+            if (!this.facetCorrectionOn || !facets || typeof facets !== 'object') return '';
+            const keys = Object.keys(facets).sort((a, b) => Number(a) - Number(b));
+            if (keys.length === 0) return '';
+            return keys.map((k) => {
+                const f = facets[k] || {};
+                const s = (Number(f.scan ?? 0) * 1000).toFixed(0);
+                const o = (Number(f.orth ?? 0) * 1000).toFixed(0);
+                return 'F' + (Number(k) + 1) + '(' + s + '/' + o + 'µm)';
+            }).join(' ');
+        },
+
+        get fileLaneSummary() {
+            const l = this.fileMeta?.lanes_cal;
+            if (!this.laneCorrectionOn || !l || typeof l !== 'object') return '';
+            return (
+                'scan=' + Number(l.scan_scale ?? 1).toFixed(4) +
+                ' step=' + Number(l.step_scale ?? 1).toFixed(4) +
+                ' seam=' + (Number(l.seam_offset_mm ?? 0) * 1000).toFixed(0) + 'µm' +
+                ' bidir=' + (Number(l.bidir_v_offset_mm ?? 0) * 1000).toFixed(0) + 'µm' +
+                ' tilt=' + Number(l.tilt_deg ?? 90).toFixed(2) + '°'
+            );
+        },
 
         /** @param {string[]} files */
         syncSelectedFile(files) {
@@ -942,6 +1006,15 @@ document.addEventListener("alpine:init", () => {
                 this.detectMode(String(value));
             });
 
+            const modalEl = document.getElementById('printjobmodal');
+            if (modalEl) {
+                modalEl.addEventListener('show.bs.modal', () => {
+                    if (this.selectedFile) {
+                        this.loadFileMetadata(this.selectedFile);
+                    }
+                });
+            }
+
             window.addEventListener('hexastorm:select-print-file', (ev) => {
                 const file = ev instanceof CustomEvent ? ev.detail?.file : '';
                 if (!file) return;
@@ -962,9 +1035,59 @@ document.addEventListener("alpine:init", () => {
         /**
          * @param {string} filename 
          */
+        async loadFileMetadata(filename) {
+            if (!filename || typeof filename !== 'string') return;
+            try {
+                const res = await fetch('/api/files/meta?file=' + encodeURIComponent(filename));
+                if (!res.ok) return;
+                const payload = await res.json();
+                if (this.selectedFile !== filename) return;
+
+                this.fileMeta = payload.meta || null;
+                this.hasPreview = Boolean(payload.has_preview);
+                this.previewUrl = this.hasPreview
+                    ? ('/api/files/preview?file=' + encodeURIComponent(filename) + '&t=' + Date.now())
+                    : '';
+
+                if (payload.type === 'gcode') {
+                    this.jobMode = 'cnc';
+                    this.canEditAdvancedSettings = false;
+                    return;
+                }
+
+                this.jobMode = 'laser';
+                const meta = payload.meta || {};
+                const exp = Number(meta.exposures ?? 1);
+                this.fileExposures = exp;
+                const hasAnyCor = Boolean(meta.facet_correction || meta.lane_correction);
+                if (hasAnyCor) {
+                    this.fileCorrectionStatus = 'corrected';
+                } else if (payload.format === 'hxp2' || meta.tagged) {
+                    this.fileCorrectionStatus = 'uncorrected';
+                } else {
+                    this.fileCorrectionStatus = 'unknown';
+                }
+
+                this.canEditAdvancedSettings = !hasAnyCor && exp === 1;
+                if (!this.canEditAdvancedSettings) {
+                    this.exposure = 1;
+                    this.singleFacet = false;
+                }
+            } catch (_) {
+                // Keep filename fallback state if offline
+            }
+        },
+
+        /**
+         * @param {string} filename 
+         */
         detectMode(filename) {
             // Fallback check voor het geval de runtime toch iets geks doorgeeft
             if (!filename || typeof filename !== 'string') return;
+
+            this.fileMeta = null;
+            this.hasPreview = false;
+            this.previewUrl = '';
 
             const parts = filename.split('.');
             const ext = (parts.length > 1 ? parts.pop() : '')?.toLowerCase() || '';
@@ -972,14 +1095,26 @@ document.addEventListener("alpine:init", () => {
             if (ext && ['gcode', 'nc', 'tap'].includes(ext)) {
                 this.jobMode = 'cnc';
                 this.canEditAdvancedSettings = false;
+                this.fileCorrectionStatus = 'unknown';
+                this.fileExposures = null;
             } else {
                 this.jobMode = 'laser';
+                const expMatch = filename.match(/_e(\d+)(?:\.\d+)?_(?:no)?cor(?:\.pat)?$/i);
+                this.fileExposures = expMatch ? Number(expMatch[1]) : null;
+                if (/_nocor(?:\.pat)?$/i.test(filename)) {
+                    this.fileCorrectionStatus = 'uncorrected';
+                } else if (/_cor(?:\.pat)?$/i.test(filename)) {
+                    this.fileCorrectionStatus = 'corrected';
+                } else {
+                    this.fileCorrectionStatus = 'unknown';
+                }
                 const isUncorrectedSingleExp = /_e1(?:\.0)?_nocor(?:\.pat)?$/i.test(filename) || filename.includes('_e1.0_nocor') || filename.includes('_e1_nocor');
                 this.canEditAdvancedSettings = isUncorrectedSingleExp;
                 if (!isUncorrectedSingleExp) {
                     this.exposure = 1;
                     this.singleFacet = false;
                 }
+                this.loadFileMetadata(filename);
             }
         },
 
@@ -998,7 +1133,6 @@ document.addEventListener("alpine:init", () => {
                     laserpower: Number(this.laserPower),
                     exposureperline: Number(this.exposure),
                     singlefacet: this.singleFacet,
-                    lanewidth_correction: Number(this.laneWidthCorrection),
                     home_before_print: this.homeBeforePrint,
                     use_custom_start: this.useCustomStart,
                     workspace_origin: [
@@ -1022,6 +1156,161 @@ document.addEventListener("alpine:init", () => {
             } finally {
                 this.isStarting = false;
             }
+        }
+    }));
+
+    // 7b. LIVE EXPOSURE PROGRESS OVERLAY
+    Alpine.data("printPreview", () => ({
+        loadedFile: '',
+        hasPreview: false,
+        previewUrl: '',
+        lanes: 1,
+
+        init() {
+            const syncPreview = () => {
+                // @ts-ignore
+                const store = Alpine.store('machine');
+                const printing = Boolean(store?.printing);
+                const filename = String(store?.job?.filename || '');
+                if (!printing || !filename || filename === 'no file name') {
+                    this.loadedFile = '';
+                    this.hasPreview = false;
+                    this.previewUrl = '';
+                    return;
+                }
+                if (filename !== this.loadedFile) {
+                    this.loadPreview(filename);
+                }
+            };
+
+            syncPreview();
+            this.$watch('$store.machine.printing', () => syncPreview());
+            this.$watch('$store.machine.job.filename', () => syncPreview());
+        },
+
+        /**
+         * @param {string} filename
+         */
+        async loadPreview(filename) {
+            this.loadedFile = filename;
+            try {
+                const res = await fetch('/api/files/meta?file=' + encodeURIComponent(filename));
+                if (!res.ok) return;
+                const payload = await res.json();
+                if (this.loadedFile !== filename) return;
+                this.lanes = Math.max(1, Number(payload.meta?.lanes || 1));
+                this.hasPreview = Boolean(payload.has_preview);
+                this.previewUrl = this.hasPreview
+                    ? ('/api/files/preview?file=' + encodeURIComponent(filename) + '&t=' + Date.now())
+                    : '';
+            } catch (_) {
+                this.hasPreview = false;
+            }
+        },
+
+        get progressOverlay() {
+            // @ts-ignore
+            const job = Alpine.store('machine')?.job || {};
+            const total = Math.max(0, Number(job.totallines || 0));
+            const cur = Math.max(0, Number(job.currentline || 0));
+            const lanes = Math.max(1, Number(this.lanes || 1));
+            const laneW = 100.0 / lanes;
+            if (total <= 0) {
+                return {
+                    exposedDoneStyle: { display: 'none' },
+                    exposedCurStyle: { display: 'none' },
+                    unexposedCurStyle: { display: 'none' },
+                    unexposedRemStyle: {
+                        position: 'absolute',
+                        left: '0%',
+                        top: '0%',
+                        width: '100%',
+                        height: '100%',
+                        background: 'rgba(0, 0, 0, 0.74)',
+                    },
+                    laserBarStyle: { display: 'none' },
+                    done: false,
+                    label: 'Preparing exposure...',
+                };
+            }
+            const done = cur >= total;
+            const linesPerLane = total / lanes;
+            const laneIdx = done
+                ? (lanes - 1)
+                : Math.min(lanes - 1, Math.floor(cur / linesPerLane));
+            const laneFrac = done
+                ? 1.0
+                : Math.max(0, Math.min(1, (cur - laneIdx * linesPerLane) / linesPerLane));
+            const isForward = (laneIdx % 2) === 0;
+
+            const doneW = done ? 100.0 : (laneIdx * laneW);
+            const curLeft = laneIdx * laneW;
+            const expTop = isForward ? ((1.0 - laneFrac) * 100.0) : 0.0;
+            const expH = laneFrac * 100.0;
+            const unexpTop = isForward ? 0.0 : (laneFrac * 100.0);
+            const unexpH = done ? 0.0 : Math.max(0, (1.0 - laneFrac) * 100.0);
+            const remLeft = (laneIdx + 1) * laneW;
+            const remW = done ? 0.0 : Math.max(0, 100.0 - remLeft);
+            const laserTop = (isForward ? (1.0 - laneFrac) : laneFrac) * 100.0;
+
+            return {
+                exposedDoneStyle: doneW > 0
+                    ? {
+                        position: 'absolute',
+                        left: '0%',
+                        top: '0%',
+                        width: doneW.toFixed(3) + '%',
+                        height: '100%',
+                        background: 'rgba(56, 189, 248, 0.14)',
+                        borderRight: '1px solid rgba(56, 189, 248, 0.25)',
+                    }
+                    : { display: 'none' },
+                exposedCurStyle: (!done && expH > 0)
+                    ? {
+                        position: 'absolute',
+                        left: curLeft.toFixed(3) + '%',
+                        top: expTop.toFixed(3) + '%',
+                        width: laneW.toFixed(3) + '%',
+                        height: expH.toFixed(3) + '%',
+                        background: 'rgba(56, 189, 248, 0.14)',
+                    }
+                    : { display: 'none' },
+                unexposedCurStyle: (!done && unexpH > 0)
+                    ? {
+                        position: 'absolute',
+                        left: curLeft.toFixed(3) + '%',
+                        top: unexpTop.toFixed(3) + '%',
+                        width: laneW.toFixed(3) + '%',
+                        height: unexpH.toFixed(3) + '%',
+                        background: 'rgba(0, 0, 0, 0.74)',
+                    }
+                    : { display: 'none' },
+                unexposedRemStyle: remW > 0
+                    ? {
+                        position: 'absolute',
+                        left: remLeft.toFixed(3) + '%',
+                        top: '0%',
+                        width: remW.toFixed(3) + '%',
+                        height: '100%',
+                        background: 'rgba(0, 0, 0, 0.74)',
+                    }
+                    : { display: 'none' },
+                laserBarStyle: !done
+                    ? {
+                        position: 'absolute',
+                        left: curLeft.toFixed(3) + '%',
+                        top: 'calc(' + laserTop.toFixed(3) + '% - 1.5px)',
+                        width: laneW.toFixed(3) + '%',
+                        height: '3px',
+                        background: '#c084fc',
+                        boxShadow: '0 0 8px 2px rgba(192, 132, 252, 0.85)',
+                    }
+                    : { display: 'none' },
+                done,
+                label: done
+                    ? 'Exposure complete'
+                    : ('Lane ' + (laneIdx + 1) + ' / ' + lanes + (isForward ? ' ↑' : ' ↓')),
+            };
         }
     }));
 
@@ -1058,10 +1347,58 @@ document.addEventListener("alpine:init", () => {
                 measured_scale_um_px: null,
                 orthogonality_deg: null,
                 calibrated: false
-            }
+            },
+            facets: /** @type {Record<string, {scan: number, orth: number}>} */ ({}),
+            lanes: {
+                scan_scale: 1.0,
+                step_scale: 1.0,
+                seam_offset_mm: 0.0,
+                bidir_v_offset_mm: 0.0,
+                tilt_deg: 90.0
+            },
+            last_report: /** @type {any} */ (null)
         },
         defaultprint: {
             lanewidth_correction: 0
+        },
+
+        get facetEntries() {
+            const facets = this.calibration?.facets;
+            if (!facets || typeof facets !== 'object') return [];
+            return Object.keys(facets)
+                .sort((a, b) => Number(a) - Number(b))
+                .map((key) => {
+                    const entry = facets[key] || { scan: 0, orth: 0 };
+                    const idx = Number(key);
+                    return {
+                        key,
+                        label: Number.isFinite(idx) ? 'F' + (idx + 1) : 'F' + key,
+                        scan_um: Number(entry.scan ?? 0) * 1000.0,
+                        orth_um: Number(entry.orth ?? 0) * 1000.0
+                    };
+                });
+        },
+
+        get hasLaneCalibration() {
+            const l = this.calibration?.lanes;
+            if (!l || typeof l !== 'object') return false;
+            return (
+                Math.abs((Number(l.scan_scale ?? 1.0)) - 1.0) > 1e-5 ||
+                Math.abs((Number(l.step_scale ?? 1.0)) - 1.0) > 1e-5 ||
+                Math.abs(Number(l.seam_offset_mm ?? 0.0)) > 1e-5 ||
+                Math.abs(Number(l.bidir_v_offset_mm ?? 0.0)) > 1e-5 ||
+                Math.abs((Number(l.tilt_deg ?? 90.0)) - 90.0) > 1e-4
+            );
+        },
+
+        resetLaneCalibration() {
+            this.calibration.lanes = {
+                scan_scale: 1.0,
+                step_scale: 1.0,
+                seam_offset_mm: 0.0,
+                bidir_v_offset_mm: 0.0,
+                tilt_deg: 90.0
+            };
         },
         isLoading: false,
         isSaving: false,
@@ -1088,7 +1425,14 @@ document.addEventListener("alpine:init", () => {
                         };
                     }
                     if (data.calibration) {
-                        this.calibration = { ...this.calibration, ...data.calibration };
+                        this.calibration = {
+                            ...this.calibration,
+                            ...data.calibration,
+                            lanes: {
+                                ...this.calibration.lanes,
+                                ...(data.calibration.lanes || {})
+                            }
+                        };
                     }
                     if (!Array.isArray(this.calibration.camera_position_axes) || this.calibration.camera_position_axes.length < 3) {
                         this.calibration.camera_position_axes = [true, false, true];
@@ -1113,6 +1457,22 @@ document.addEventListener("alpine:init", () => {
                     }
                     if (Array.isArray(storeCal?.camera_position_axes) && storeCal.camera_position_axes.length >= 3) {
                         this.calibration.camera_position_axes = storeCal.camera_position_axes.slice(0, 3).map(Boolean);
+                    }
+                    if (storeCal?.facets && typeof storeCal.facets === 'object') {
+                        this.calibration.facets = JSON.parse(JSON.stringify(storeCal.facets));
+                    }
+                    if (storeCal?.lanes && typeof storeCal.lanes === 'object') {
+                        this.calibration.lanes = {
+                            scan_scale: 1.0,
+                            step_scale: 1.0,
+                            seam_offset_mm: 0.0,
+                            bidir_v_offset_mm: 0.0,
+                            tilt_deg: 90.0,
+                            ...storeCal.lanes
+                        };
+                    }
+                    if (storeCal && 'last_report' in storeCal) {
+                        this.calibration.last_report = storeCal.last_report;
                     }
                     // @ts-ignore
                     const storeTools = Alpine.store('machine')?.tools;

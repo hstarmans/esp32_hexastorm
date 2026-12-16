@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import math
 import struct
@@ -32,6 +33,27 @@ from .. import constants
 from ..constants import CONFIG, NVS_STORE
 
 logger = logging.getLogger(__name__)
+
+
+def read_pat_info(filepath):
+    """Read optional ``HXP2`` metadata + PNG preview offsets from a ``.pat`` file.
+
+    Returns ``(meta_dict_or_none, png_offset, png_len, payload_offset)``.
+    Legacy raw-zlib ``.pat`` files return ``(None, 0, 0, 0)``.
+    """
+    with open(filepath, "rb") as f:
+        if f.read(4) != b"HXP2":
+            return None, 0, 0, 0
+        sizes = f.read(8)
+        if len(sizes) < 8:
+            raise ValueError("Truncated HXP2 header")
+        meta_len, png_len = struct.unpack("<II", sizes)
+        meta_bytes = f.read(meta_len)
+        if len(meta_bytes) != meta_len:
+            raise ValueError("Truncated HXP2 metadata")
+        meta = json.loads(meta_bytes.decode("utf-8"))
+        png_offset = 12 + meta_len
+        return meta, png_offset, png_len, png_offset + png_len
 
 
 def _parse_job_suffix(fname):
@@ -1104,7 +1126,19 @@ class BaseLaserhead:
         self.state["printing"] = True
         self.state["job"]["filename"] = fname
         self.state["job"]["laserpower"] = CONFIG["defaultprint"]["laserpower"]
-        file_exposures, optical_correction = _parse_job_suffix(fname)
+        meta = None
+        try:
+            meta, _png_off, _png_len, _pay_off = read_pat_info(self.get_job_path(fname))
+        except (OSError, ValueError):
+            meta = None
+
+        if meta is not None:
+            file_exposures = int(meta.get("exposures", 1))
+            optical_correction = bool(
+                meta.get("facet_correction", False) or meta.get("lane_correction", False)
+            )
+        else:
+            file_exposures, optical_correction = _parse_job_suffix(fname)
         exposures_gui = CONFIG["defaultprint"]["exposureperline"]
         single_facet = self.state["job"]["singlefacet"] = CONFIG["defaultprint"][
             "singlefacet"
@@ -1161,9 +1195,17 @@ class BaseLaserhead:
         )
 
         with open(self.get_job_path(fname), "rb") as f:  # noqa: SIM117, ASYNC230, in micropython this should be done
+            if f.read(4) == b"HXP2":
+                sizes = f.read(8)
+                meta_len, png_len = struct.unpack("<II", sizes)
+                f.seek(12 + meta_len + png_len)
+            else:
+                f.seek(0)
             with deflate.DeflateIO(f, deflate.ZLIB) as d:
                 # Header
-                correction = constants.CONFIG["defaultprint"]["lanewidth_correction"]
+                correction = float(
+                    constants.CONFIG["defaultprint"].get("lanewidth_correction", 0.0)
+                )
                 logger.info(f"Lanewdith correction {correction}.")
                 lane_width = struct.unpack("<f", d.read(4))[0] + correction
                 facets_lane = struct.unpack("<I", d.read(4))[0]

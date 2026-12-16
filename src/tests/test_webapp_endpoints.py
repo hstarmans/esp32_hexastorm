@@ -138,6 +138,17 @@ def test_auth_login_logout_and_template_render():
         assert "window.__INITIAL_FILES__" in home_html
         assert 'x-for="file in $store.machine.files"' in home_html
         assert "static/home.js" in home_html
+        assert "Facet Offsets (Camera Calibration)" in home_html
+        assert "calibration.lanes.scan_scale" in home_html
+        assert "fileCorrectionStatus" in home_html
+        assert "hasPreview" in home_html
+        assert 'x-show="canEditAdvancedSettings"' in home_html
+        assert 'x-data="printPreview"' in home_html
+        assert "progressOverlay" in home_html
+        assert 'id="lanewidthcorrection"' not in home_html
+        assert 'id="modecnc"' not in home_html
+        assert 'id="modelaser"' not in home_html
+        assert "Lane Width Correction" not in home_html
 
         res_logout = await client.get("/logout")
         assert res_logout.status_code == 302
@@ -436,6 +447,26 @@ def test_print_control_and_settings_and_ota_check(monkeypatch):
             "defaultprint",
             "calibration",
         }
+        assert settings_data["calibration"]["lanes"]["scan_scale"] == 1.0
+        assert settings_data["calibration"]["lanes"]["tilt_deg"] == 90.0
+
+        updated_cal = dict(settings_data["calibration"])
+        updated_cal["facets"] = {"0": {"scan": 0.01, "orth": -0.02}}
+        updated_cal["lanes"] = {
+            "scan_scale": 0.967,
+            "step_scale": 1.005,
+            "seam_offset_mm": -0.04,
+            "bidir_v_offset_mm": 0.02,
+            "tilt_deg": 90.25,
+        }
+        res_save_cal = await client.post(
+            "/api/settings",
+            body=json.dumps({"calibration": updated_cal}),
+            headers={"Content-Type": "application/json"},
+        )
+        assert res_save_cal.status_code == 200
+        assert constants.CONFIG["calibration"]["lanes"]["scan_scale"] == 0.967
+        assert constants.CONFIG["calibration"]["facets"]["0"]["scan"] == 0.01
 
         updated_defaultprint = dict(settings_data["defaultprint"])
         updated_defaultprint["lanewidth_correction"] = 0.25
@@ -447,7 +478,7 @@ def test_print_control_and_settings_and_ota_check(monkeypatch):
         assert res_save.status_code == 200
         assert _json(res_save)["status"] == "success"
         assert constants.CONFIG["defaultprint"]["lanewidth_correction"] == 0.25
-        assert len(motor_apply_calls) == 1
+        assert len(motor_apply_calls) == 2
 
         res_start = await client.post(
             "/print/control",
@@ -458,7 +489,6 @@ def test_print_control_and_settings_and_ota_check(monkeypatch):
                     "laserpower": 110,
                     "exposureperline": 2,
                     "singlefacet": False,
-                    "lanewidth_correction": 0.1,
                     "workspace_origin": [1.0, 2.0, 0.0],
                     "home_before_print": False,
                     "use_custom_start": False,
@@ -745,4 +775,107 @@ def test_print_loop_timeout_sets_clear_error_and_cleans_up(tmp_path, monkeypatch
         assert "lane 1/1" in err_msg
 
     asyncio.run(run())
+
+
+def test_hxp2_file_meta_preview_and_stream(tmp_path, monkeypatch):
+    """Verify /api/files/<name>/meta, /preview, and HXP2 print_loop streaming."""
+    import struct
+    import zlib
+    import control.laserhead.base as base_mod
+
+    job_dir = tmp_path / "jobs"
+    job_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setitem(constants.CONFIG["webserver"], "job_folder", str(job_dir))
+
+    # Build a minimal valid HXP2 .pat file (with untagged filename)
+    meta = {
+        "version": 2,
+        "source": "demo.svg",
+        "width_mm": 10.0,
+        "height_mm": 8.0,
+        "lanes": 2,
+        "lanewidth_mm": 5.5975,
+        "exposures": 4,
+        "facet_correction": True,
+        "lane_correction": False,
+        "facets": {"0": {"scan": 0.01, "orth": -0.02}},
+        "lanes_cal": {"scan_scale": 1.0},
+    }
+    meta_bytes = json.dumps(meta).encode("utf-8")
+    png_bytes = b"\x89PNG\r\n\x1a\nFAKE_PNG_THUMB"
+    # Empty zlib payload with 0 facets_in_lane, 1 lane so print_loop finishes immediately
+    zlib_payload = zlib.compress(struct.pack("<fII", 5.5975, 0, 1))
+    hxp2_bytes = (
+        b"HXP2"
+        + struct.pack("<II", len(meta_bytes), len(png_bytes))
+        + meta_bytes
+        + png_bytes
+        + zlib_payload
+    )
+    (job_dir / "clean_board.pat").write_bytes(hxp2_bytes)
+    (job_dir / "legacy_e1_nocor.pat").write_bytes(zlib_payload)
+
+    async def noop(*_args, **_kwargs):
+        return None
+
+    async def fast_sleep(*_args, **_kwargs):
+        return None
+
+    async def fake_sync(*_args, **_kwargs):
+        return True
+
+    async def fake_remap(*_args, **_kwargs):
+        return 0
+
+    monkeypatch.setattr(base_mod.asyncio, "sleep", fast_sleep)
+    monkeypatch.setattr(laserhead, "flush_buffer", noop)
+    monkeypatch.setattr(laserhead, "gotopoint", noop)
+    monkeypatch.setattr(laserhead, "enable_comp", noop)
+    monkeypatch.setattr(laserhead, "synchronize", fake_sync)
+    monkeypatch.setattr(laserhead, "remap", fake_remap)
+    monkeypatch.setattr(laserhead, "wait_fifo_empty", noop)
+
+    async def run():
+        client = TestClient(webapp.app)
+        await login(client)
+
+        res_meta = await client.get("/api/files/meta?file=clean_board.pat")
+        assert res_meta.status_code == 200
+        m_json = _json(res_meta)
+        assert m_json["format"] == "hxp2"
+        assert m_json["has_preview"] is True
+        assert m_json["meta"]["exposures"] == 4
+        assert m_json["meta"]["facet_correction"] is True
+
+        res_prev = await client.get("/api/files/preview?file=clean_board.pat")
+        assert res_prev.status_code == 200
+        assert res_prev.body == png_bytes
+
+        res_leg = await client.get("/api/files/meta?file=legacy_e1_nocor.pat")
+        assert res_leg.status_code == 200
+        l_json = _json(res_leg)
+        assert l_json["format"] == "legacy"
+        assert l_json["has_preview"] is False
+        assert l_json["meta"]["exposures"] == 1
+        assert l_json["meta"]["facet_correction"] is False
+
+        res_leg_prev = await client.get("/api/files/preview?file=legacy_e1_nocor.pat")
+        assert res_leg_prev.status_code == 404
+
+        res_bad = await client.get("/api/files/meta?file=..%2Fsecret")
+        assert res_bad.status_code == 400
+
+        # Verify print_loop_prep rejects runtime repeat > 1 on HXP2 corrected file
+        constants.CONFIG["defaultprint"]["exposureperline"] = 4
+        assert await laserhead.print_loop_prep("clean_board.pat") is False
+
+        # And succeeds + streams past HXP2 header when exposureperline == 1
+        constants.CONFIG["defaultprint"]["exposureperline"] = 1
+        constants.CONFIG["defaultprint"]["singlefacet"] = False
+        await laserhead.print_loop("clean_board.pat")
+        assert laserhead.state["job"]["exposureperline"] == 4
+        assert laserhead.state["error_message"] is None
+
+    asyncio.run(run())
+
 

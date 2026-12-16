@@ -11,7 +11,7 @@
 
     <div id="controlstate"
         class="container-fluid pb-4"
-        {% if state.get('printing', False) %}style="max-width: 1200px; display: none;"{% else %}style="max-width: 1200px;"{% endif %}
+        {% if state.get('printing', False) %}style="max-width: 75rem; display: none;"{% else %}style="max-width: 75rem;"{% endif %}
         x-data="movement"
         x-show="!$store.machine.printing"
         x-cloak>

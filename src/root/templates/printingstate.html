@@ -1,6 +1,6 @@
 <div id="printingstate" 
      class="container-fluid mb-4" 
-     {% if not state.get('printing', False) %}style="max-width: 800px; display: none;"{% else %}style="max-width: 800px;"{% endif %}
+     {% if not state.get('printing', False) %}style="max-width: 50rem; display: none;"{% else %}style="max-width: 50rem;"{% endif %}
      x-data="commands"
      x-show="$store.machine.printing"
      x-cloak
@@ -58,6 +58,24 @@
                     <i class="bi" :class="$store.machine.job.singlefacet ? 'bi-bullseye' : 'bi-grid-3x3'"></i>
                     <span x-text="$store.machine.job.singlefacet ? 'Single Facet' : 'Multi Facet'"></span>
                 </span>
+            </div>
+
+            <!-- Live Exposure Progress Preview -->
+            <div x-data="printPreview" x-show="hasPreview" x-cloak class="mb-3">
+                <div class="p-2 bg-black rounded border border-secondary text-center">
+                    <div class="position-relative d-inline-block overflow-hidden">
+                        <img :src="previewUrl" alt="Live exposure progress"
+                             style="max-height: 260px; max-width: 100%; display: block;">
+                        <div style="position: absolute; inset: 0; pointer-events: none;">
+                            <div :style="progressOverlay.exposedDoneStyle"></div>
+                            <div :style="progressOverlay.exposedCurStyle"></div>
+                            <div :style="progressOverlay.unexposedCurStyle"></div>
+                            <div :style="progressOverlay.unexposedRemStyle"></div>
+                            <div :style="progressOverlay.laserBarStyle"></div>
+                        </div>
+                    </div>
+                    <div class="small font-monospace text-info mt-1" x-text="progressOverlay.label"></div>
+                </div>
             </div>
 
             <div class="progress bg-secondary mb-4" style="height: 30px;">
