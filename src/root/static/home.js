@@ -1099,11 +1099,11 @@ document.addEventListener("alpine:init", () => {
                 this.fileExposures = null;
             } else {
                 this.jobMode = 'laser';
-                const expMatch = filename.match(/_e(\d+)(?:\.\d+)?_(?:no)?cor(?:\.pat)?$/i);
+                const expMatch = filename.match(/_e(\d+)(?:\.\d+)?_(?:no|f|l|fl)?cor(?:\.pat)?$/i);
                 this.fileExposures = expMatch ? Number(expMatch[1]) : null;
                 if (/_nocor(?:\.pat)?$/i.test(filename)) {
                     this.fileCorrectionStatus = 'uncorrected';
-                } else if (/_cor(?:\.pat)?$/i.test(filename)) {
+                } else if (/_(?:f|l|fl)?cor(?:\.pat)?$/i.test(filename)) {
                     this.fileCorrectionStatus = 'corrected';
                 } else {
                     this.fileCorrectionStatus = 'unknown';

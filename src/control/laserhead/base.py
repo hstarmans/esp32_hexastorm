@@ -59,8 +59,8 @@ def read_pat_info(filepath):
 def _parse_job_suffix(fname):
     """Extract per-line exposure count and optical-correction flag from the job filename.
 
-    Expected filename stem pattern: ``<base>_e<N>_<cor|nocor>``
-    e.g. ``circuit_e1_nocor.pat``  or  ``circuit_e4_cor.pat``
+    Expected filename stem pattern: ``<base>_e<N>_<cor|fcor|lcor|flcor|nocor>``
+    e.g. ``circuit_e1_nocor.pat``, ``circuit_e4_fcor.pat``, or ``circuit_e4_cor.pat``
 
     Returns:
         (file_exposures: int, optical_correction: bool), or (None, None) if the
@@ -69,11 +69,11 @@ def _parse_job_suffix(fname):
     # Strip path and extension, work with the bare stem
     stem = fname.rsplit(".", 1)[0].rsplit("/", 1)[-1]
     parts = stem.split("_")
-    if len(parts) < 3:  # need at least <base> _e<N> _<cor|nocor>
+    if len(parts) < 3:  # need at least <base> _e<N> _<cor|fcor|lcor|flcor|nocor>
         return None, None
     cor_part = parts[-1]
     exp_part = parts[-2]
-    if cor_part not in ("cor", "nocor"):
+    if cor_part not in ("cor", "fcor", "lcor", "flcor", "nocor"):
         return None, None
     if not exp_part.startswith("e"):
         return None, None
@@ -81,7 +81,7 @@ def _parse_job_suffix(fname):
         file_exposures = int(float(exp_part[1:]))
     except ValueError:
         return None, None
-    return file_exposures, cor_part == "cor"
+    return file_exposures, cor_part != "nocor"
 
 
 def _parse_gcode_words(raw_line: str) -> "list[tuple[str, float]]":
@@ -1169,7 +1169,7 @@ class BaseLaserhead:
                 self.state["job"]["exposureperline"] = file_exposures
 
         basestring = (
-            f"Printing with laserpower {self.state['job']['laserpower']}"
+            f"Printing '{fname}' with laserpower {self.state['job']['laserpower']}"
             f" and {self.state['job']['exposureperline']} exposures, "
         )
         if self.state["job"]["singlefacet"]:
@@ -1206,7 +1206,7 @@ class BaseLaserhead:
                 correction = float(
                     constants.CONFIG["defaultprint"].get("lanewidth_correction", 0.0)
                 )
-                logger.info(f"Lanewdith correction {correction}.")
+                logger.info(f"Lanewidth correction {correction}.")
                 lane_width = struct.unpack("<f", d.read(4))[0] + correction
                 facets_lane = struct.unpack("<I", d.read(4))[0]
                 lanes = struct.unpack("<I", d.read(4))[0]
@@ -1288,17 +1288,12 @@ class BaseLaserhead:
                     )
                     return
 
-                # ensure facet 0 is at the start
+                # Ensure facet 0 is aligned at the start of every lane
                 offset_0 = await self.remap(facet_id=0)
-                # internal facet counter needs to align with calibration table
                 if offset_0 != 0:
                     logger.info(
-                        f"Rotational offset detected: shifting start by {offset_0} lines."
+                        f"Rotational offset detected: shifting each lane start by {offset_0} lines."
                     )
-                    self.enable_steppers = False
-                    for _ in range(offset_0):
-                        await self.write_events([], steps_line=0)
-                    self.enable_steppers = True
                 scan_axis = self.cfg.motor_cfg["orth2lsrline"]
                 axis_idx = ["x", "y", "z"].index(scan_axis)
                 steps_per_mm = self.cfg.motor_cfg["steps_mm"][scan_axis]
@@ -1319,15 +1314,21 @@ class BaseLaserhead:
                         if await self.handle_pausing_and_stopping():
                             await self.write_line([])
                             break
-                        self.state["job"]["currentline"] = int(lane * facets_lane)
-                        self.state["job"]["printingtime"] = round(time() - start_time)
-                        await self.notify_listeners()
-                        logger.info(f"Exposing lane {lane + 1} from {lanes}.")
                         if lane > 0:
+                            await self.wait_fifo_empty(timeout=60.0)
                             logger.info("Moving in y-direction for next lane.")
                             await self.gotopoint(
                                 [0, lane_width, 0], absolute=False, check_sensors=False
                             )
+                        self.state["job"]["currentline"] = int(lane * facets_lane)
+                        self.state["job"]["printingtime"] = round(time() - start_time)
+                        await self.notify_listeners()
+                        logger.info(f"Exposing lane {lane + 1} from {lanes}.")
+                        # Re-align FPGA linecnt to calibrated facet 0 for every lane
+                        # (last_scanline at the end of the previous lane resets linecnt to 0).
+                        if offset_0 != 0 and not self.state["job"]["singlefacet"]:
+                            for _ in range(offset_0):
+                                await self.write_events([], steps_line=0)
                         lane_start_x = float(self._position[axis_idx])
                         direction_sign = 1 if (lane % 2 == 0) else -1
                         if lane % 2 == 1:
@@ -1450,7 +1451,7 @@ class BaseLaserhead:
         # disable scanhead
         await self.notify_listeners()
         logger.info("Waiting for stopline to execute.")
-        await self.wait_fifo_empty()
+        await self.wait_fifo_empty(timeout=60.0)
         await self.synchronize(False)
         logger.info(
             f"Returning laser head to Laser Zero (WPOS {start_x}, {start_y})."
@@ -1462,12 +1463,12 @@ class BaseLaserhead:
             workspace=True,
             check_sensors=False,
         )
-        await self.wait_fifo_empty()
+        await self.wait_fifo_empty(timeout=30.0)
         self.enable_steppers = False
         if (await self.fpga_state)["error"]:
             logger.info("Error detected during printing")
         logger.info(
-            f"Finished exposure. Total printing time {self.state['job']['printingtime']}"
+            f"Finished exposure of '{fname}'. Total printing time {self.state['job']['printingtime']}s"
         )
         self.state["printing"] = False
         await self.notify_listeners()

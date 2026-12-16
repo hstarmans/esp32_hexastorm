@@ -498,7 +498,13 @@ def test_event_driven_print_loop_and_zero_steps(tmp_path, monkeypatch):
     import zlib
 
     from control import constants
-    from control.laserhead.base import BaseLaserhead
+    from control.laserhead.base import BaseLaserhead, _parse_job_suffix
+
+    assert _parse_job_suffix("job_e4_fcor.pat") == (4, True)
+    assert _parse_job_suffix("job_e4_lcor.pat") == (4, True)
+    assert _parse_job_suffix("job_e4_flcor.pat") == (4, True)
+    assert _parse_job_suffix("job_e4_cor.pat") == (4, True)
+    assert _parse_job_suffix("job_e1_nocor.pat") == (1, False)
     from hexastorm import ulabext
     from hexastorm.config import Spi
 
@@ -704,7 +710,13 @@ def test_check_crash_loop_rtc_raises_in_safe_mode(monkeypatch):
 def test_print_loop_prep_without_suffix_and_invalid_override(monkeypatch):
     """Verify plain job names work and invalid GUI exposure overrides reset printing."""
     from control import constants
-    from control.laserhead.base import BaseLaserhead
+    from control.laserhead.base import BaseLaserhead, _parse_job_suffix
+
+    assert _parse_job_suffix("job_e4_fcor.pat") == (4, True)
+    assert _parse_job_suffix("job_e4_lcor.pat") == (4, True)
+    assert _parse_job_suffix("job_e4_flcor.pat") == (4, True)
+    assert _parse_job_suffix("job_e4_cor.pat") == (4, True)
+    assert _parse_job_suffix("job_e1_nocor.pat") == (1, False)
 
     lh = BaseLaserhead()
     monkeypatch.setitem(constants.CONFIG["defaultprint"], "exposureperline", 2)
@@ -727,7 +739,13 @@ def test_print_loop_aborts_on_sync_failure(tmp_path, monkeypatch):
     import zlib
 
     from control import constants
-    from control.laserhead.base import BaseLaserhead
+    from control.laserhead.base import BaseLaserhead, _parse_job_suffix
+
+    assert _parse_job_suffix("job_e4_fcor.pat") == (4, True)
+    assert _parse_job_suffix("job_e4_lcor.pat") == (4, True)
+    assert _parse_job_suffix("job_e4_flcor.pat") == (4, True)
+    assert _parse_job_suffix("job_e4_cor.pat") == (4, True)
+    assert _parse_job_suffix("job_e1_nocor.pat") == (1, False)
 
     lh = BaseLaserhead()
     bits_scanline = int(lh.cfg.get_optical_params()["bitsinscanline"])
@@ -2061,3 +2079,149 @@ def test_camera_controller_shares_laserhead_i2c_bus(monkeypatch):
     assert captured[-1].get("i2c") is explicit_i2c
     assert "sda_pin" not in captured[-1]
     assert "scl_pin" not in captured[-1]
+
+
+def test_print_loop_realigns_facet_offset_every_lane(tmp_path, monkeypatch, caplog):
+    """Verify print_loop re-sends offset_0 alignment lines at the start of every lane (and skips for singlefacet)."""
+    import logging
+    import struct
+    import zlib
+
+    from control import constants
+    from control.laserhead.base import BaseLaserhead, _parse_job_suffix
+
+    assert _parse_job_suffix("job_e4_fcor.pat") == (4, True)
+    assert _parse_job_suffix("job_e4_lcor.pat") == (4, True)
+    assert _parse_job_suffix("job_e4_flcor.pat") == (4, True)
+    assert _parse_job_suffix("job_e4_cor.pat") == (4, True)
+    assert _parse_job_suffix("job_e1_nocor.pat") == (1, False)
+
+    lh = BaseLaserhead()
+
+    def build_pat(filename: str, lanes: int, facets_lane: int, steps_line: float) -> str:
+        compressor = zlib.compressobj()
+        pat_bytes = bytearray()
+        pat_bytes.extend(
+            compressor.compress(struct.pack("<fII", 1.5, facets_lane, lanes))
+        )
+        for lane_idx in range(lanes):
+            direction = 1 if lane_idx % 2 == 0 else 0
+            for _ in range(facets_lane):
+                line_bytes = lh.events_to_byte_list(
+                    [(100, 255), (200, 0)], steps_line=steps_line, direction=direction
+                )
+                for pkt in lh.byte_to_cmd_list(line_bytes):
+                    pat_bytes.extend(compressor.compress(pkt))
+        pat_bytes.extend(compressor.flush())
+        (tmp_path / filename).write_bytes(bytes(pat_bytes))
+        return filename
+
+    fname_multi = build_pat("realign_3lanes_e4_cor.pat", lanes=3, facets_lane=4, steps_line=0.25)
+    fname_single = build_pat("single_2lanes_e1_nocor.pat", lanes=2, facets_lane=2, steps_line=1.0)
+
+    monkeypatch.setitem(constants.CONFIG["webserver"], "job_folder", str(tmp_path))
+    monkeypatch.setitem(constants.CONFIG["defaultprint"], "home_before_print", False)
+    monkeypatch.setitem(constants.CONFIG["defaultprint"], "use_custom_start", False)
+
+    async def fast_sleep(_delay):
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+
+    async def fake_remap(facet_id=0):
+        return 2
+
+    monkeypatch.setattr(lh, "remap", fake_remap)
+
+    events_log: list[tuple] = []
+    fifo_waits: list[float] = []
+    orig_gotopoint = lh.gotopoint
+    orig_write_events = lh.write_events
+    orig_write_line = lh.write_line
+    orig_send_command = lh.send_command
+    orig_wait_fifo = lh.wait_fifo_empty
+
+    async def spy_wait_fifo_empty(poll_interval=0.01, check_sensors=False, timeout=5.0):
+        fifo_waits.append(float(timeout))
+        events_log.append(("wait_fifo", float(timeout)))
+        return await orig_wait_fifo(
+            poll_interval=poll_interval, check_sensors=check_sensors, timeout=timeout
+        )
+
+    async def spy_gotopoint(position, **kwargs):
+        if not kwargs.get("absolute", True):
+            events_log.append(("lane_move", list(position)))
+        return await orig_gotopoint(position, **kwargs)
+
+    async def spy_write_events(events, steps_line=1, direction=0, repetitions=1, facet=None):
+        events_log.append(("align_line", steps_line, lh.enable_steppers))
+        return await orig_write_events(
+            events,
+            steps_line=steps_line,
+            direction=direction,
+            repetitions=repetitions,
+            facet=facet,
+        )
+
+    async def spy_write_line(bit_lst, steps_line=1, direction=0, repetitions=1, facet=None):
+        if len(bit_lst) == 0:
+            events_log.append(("end_lane", lh.enable_steppers))
+        return await orig_write_line(
+            bit_lst,
+            steps_line=steps_line,
+            direction=direction,
+            repetitions=repetitions,
+            facet=facet,
+        )
+
+    async def spy_send_command(command, timeout=0):
+        if hasattr(command, "__len__") and len(command) > 0:
+            n_lines = lh._count_scanlines_in_command(command)
+            if n_lines > 0:
+                events_log.append(("scanlines", n_lines, lh.enable_steppers))
+        return await orig_send_command(command, timeout=timeout)
+
+    monkeypatch.setattr(lh, "gotopoint", spy_gotopoint)
+    monkeypatch.setattr(lh, "write_events", spy_write_events)
+    monkeypatch.setattr(lh, "write_line", spy_write_line)
+    monkeypatch.setattr(lh, "send_command", spy_send_command)
+    monkeypatch.setattr(lh, "wait_fifo_empty", spy_wait_fifo_empty)
+
+    # Case 1: 3-lane corrected pattern with offset_0=2 -> 2 alignment lines before EVERY lane
+    monkeypatch.setitem(constants.CONFIG["defaultprint"], "singlefacet", False)
+    monkeypatch.setitem(constants.CONFIG["defaultprint"], "exposureperline", 1)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="control.laserhead.base"):
+        asyncio.run(lh.print_loop(fname_multi))
+
+    assert any(f"Printing '{fname_multi}'" in m for m in caplog.messages)
+    assert any(f"Finished exposure of '{fname_multi}'" in m for m in caplog.messages)
+    assert events_log == [
+        ("align_line", 0, True),
+        ("align_line", 0, True),
+        ("scanlines", 4, True),
+        ("end_lane", True),
+        ("wait_fifo", 60.0),
+        ("lane_move", [0, 1.5, 0]),
+        ("align_line", 0, True),
+        ("align_line", 0, True),
+        ("scanlines", 4, True),
+        ("end_lane", True),
+        ("wait_fifo", 60.0),
+        ("lane_move", [0, 1.5, 0]),
+        ("align_line", 0, True),
+        ("align_line", 0, True),
+        ("scanlines", 4, True),
+        ("end_lane", True),
+        ("wait_fifo", 60.0),
+        ("wait_fifo", 30.0),
+    ]
+
+    # Case 2: singlefacet=True skips offset_0 alignment lines
+    events_log.clear()
+    monkeypatch.setitem(constants.CONFIG["defaultprint"], "singlefacet", True)
+    monkeypatch.setitem(constants.CONFIG["defaultprint"], "exposureperline", 1)
+    asyncio.run(lh.print_loop(fname_single))
+
+    align_calls = [ev for ev in events_log if ev[0] == "align_line"]
+    assert align_calls == []
