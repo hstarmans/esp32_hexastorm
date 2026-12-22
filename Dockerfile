@@ -7,8 +7,15 @@ ARG MICROPYTHON_VERSION=v1.28.0
 ENV IDF_PATH=/opt/esp/idf \
     IDF_TOOLS_PATH=/opt/esp \
     IDF_SKIP_TOOLS_CHECK=1 \
+    IDF_SKIP_CHECK_SUBMODULES=1 \
     MICROPYTHON_DIR=/opt/micropython \
     FPGA_VENV=/opt/fpga-venv
+
+# Use HTTPS mirrors (some networks block plain HTTP). The base image lacks CA certificates, so
+# ca-certificates is bootstrapped without TLS peer checks; apt still verifies GPG signatures.
+RUN sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources \
+    && apt-get -o Acquire::https::Verify-Peer=false update \
+    && apt-get -o Acquire::https::Verify-Peer=false install -y --no-install-recommends ca-certificates
 
 # Minimal system build dependencies for ESP-IDF, mpy-cross, and MicroPython unix/esp32 ports.
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -33,8 +40,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && git config --system --add safe.directory '*'
 
-# Shallow-clone ESP-IDF and its submodules (fallback to blobless clone if a submodule SHA is unadvertised).
+# Shallow-clone ESP-IDF and only the submodules an ESP32-S3 build compiles. Skipped: BT controller
+# libs for other chips, OpenThread, and BLE mesh (all guarded by target/Kconfig checks in IDF).
+# IDF_SKIP_CHECK_SUBMODULES=1 stops CMake from re-fetching them at build time.
+# Falls back to a blobless clone if a submodule SHA is unadvertised.
 RUN git clone --depth 1 --branch "${IDF_VERSION}" https://github.com/espressif/esp-idf.git "${IDF_PATH}" \
+    && for sm in \
+        components/bt/controller/lib_esp32 \
+        components/bt/controller/lib_esp32c2/esp32c2-bt-lib \
+        components/bt/controller/lib_esp32c5/esp32c5-bt-lib \
+        components/bt/controller/lib_esp32c6/esp32c6-bt-lib \
+        components/bt/controller/lib_esp32h2/esp32h2-bt-lib \
+        components/bt/esp_ble_mesh/lib/lib \
+        components/openthread/openthread \
+        components/openthread/lib; \
+       do git -C "${IDF_PATH}" config "submodule.${sm}.update" none; done \
     && (git -C "${IDF_PATH}" submodule update --init --recursive --depth 1 --jobs 8 \
         || git -C "${IDF_PATH}" submodule update --init --recursive --filter=blob:none --jobs 8)
 

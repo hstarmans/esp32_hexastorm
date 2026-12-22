@@ -1671,7 +1671,28 @@ async def static(request, path):
         # directory traversal is not allowed
         return "Not found", 404
     cache_age = 86400 if constants.ESP32 else 0
-    return send_file(f"{static_dir}/" + path, max_age=cache_age)
+    # Vendored file names carry a version or content hash, so they never change.
+    immutable = constants.ESP32 and path.startswith("vendor/")
+    if immutable:
+        cache_age = 31536000
+    full_path = f"{static_dir}/" + path
+    content_type = "font/woff2" if path.endswith(".woff2") else None
+    try:
+        # Vendored libraries are stored pre-gzipped to save flash.
+        os.stat(full_path + ".gz")
+    except OSError:
+        res = send_file(full_path, max_age=cache_age, content_type=content_type)
+    else:
+        res = send_file(
+            full_path,
+            max_age=cache_age,
+            content_type=content_type,
+            compressed=True,
+            file_extension=".gz",
+        )
+    if immutable:
+        res.headers["Cache-Control"] += ", immutable"
+    return res
 
 
 def main():

@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import gzip
 import json
 import re
 from pathlib import Path
@@ -7,6 +8,7 @@ from typing import Any
 
 import pytest
 
+import vendor_assets
 from control import constants, webapp
 from control.camera import camera
 from control.laserhead import base as base_mod
@@ -552,7 +554,41 @@ def test_static_files_and_path_traversal():
         res_trav = await client.get("/static/../config.json")
         assert res_trav.status_code == 404
 
+        res_gz = await client.get("/static/vendor/bootstrap-5.3.3.min.css")
+        assert res_gz.status_code == 200
+        assert res_gz.headers["Content-Encoding"] == "gzip"
+        assert res_gz.headers["Content-Type"] == "text/css"
+        assert res_gz.headers["Cache-Control"] == "max-age=0"
+        assert gzip.decompress(res_gz.body).startswith(b"@charset")
+
     asyncio.run(run())
+
+
+def test_vendor_files_are_immutable_on_esp32(monkeypatch):
+    """Versioned /static/vendor/ files get a one-year immutable cache on the device."""
+    monkeypatch.setattr(constants, "ESP32", True)
+
+    async def run():
+        client = TestClient(webapp.app)
+        res = await client.get("/static/vendor/htmx-2.0.8.min.js")
+        assert res.headers["Cache-Control"] == "max-age=31536000, immutable"
+        res_js = await client.get("/static/home.js")
+        assert res_js.headers["Cache-Control"] == "max-age=86400"
+
+    asyncio.run(run())
+
+
+def test_vendored_icon_subset_covers_templates():
+    """Fails when a template uses a bi-* icon missing from the subset; run `uv run vendor-assets`."""
+    header = (vendor_assets.HEADER_TEMPLATE).read_text(encoding="utf-8")
+    css_name = re.search(r"/static/vendor/(bootstrap-icons-[0-9a-f]+\.css)", header)
+    assert css_name, "base_header.html must link the subset icons stylesheet"
+    css_gz = vendor_assets.VENDOR_DIR / (css_name.group(1) + ".gz")
+    css = gzip.decompress(css_gz.read_bytes()).decode()
+    shipped = set(re.findall(r"\.(bi-[a-z0-9-]+)::before", css))
+    assert vendor_assets.used_icons() <= shipped
+    font = re.search(r'url\("([^"]+\.woff2)"\)', css)
+    assert font and (vendor_assets.VENDOR_DIR / font.group(1)).is_file()
 
 
 def test_frontend_routes_match_registered_webapp_routes():

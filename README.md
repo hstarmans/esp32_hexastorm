@@ -77,7 +77,7 @@ The **Camera & Calibration** panel (`camera_panel.html`, `src/control/calibratio
 | [src/manifest.py](src/manifest.py)                       | Packs `src/root/` via `freezefs` and freezes `control/`, `vendor/`, `deps/` & `hexastorm`                                                     |
 | [src/micropython.cmake](src/micropython.cmake)           | Integrates `deps/micropython-ulab` and `deps/micropython-camera-API` into MicroPython build                                                           |
 | [src/build.py](src/build.py)                             | One-command firmware builder (`--docker` or native) and host/SSH `esptool` flash CLI                                                                  |
-| [src/root/](src/root/)                                   | Web UI HTML templates, `static/home.js`, factory `config.json`, and mock runtime files                                                                |
+| [src/root/](src/root/)                                   | Web UI HTML templates, `static/home.js`, gzipped offline UI libraries in `static/vendor/` (`uv run vendor-assets`), factory `config.json`, and mock runtime files |
 | [src/tests/](src/tests/)                                 | Pytest endpoint, UI-contract, layout/Docker, and `FakeScanhead` calibration tests + on-device scripts                                                   |
 
 ---

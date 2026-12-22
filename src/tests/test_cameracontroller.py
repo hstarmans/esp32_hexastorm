@@ -4,6 +4,7 @@ import importlib.util
 import json
 from typing import Any, ClassVar
 
+import pytest
 from control.camera import camera
 from control.webapp import app
 from microdot.test_client import TestClient
@@ -884,18 +885,24 @@ def test_calibration_esp32_uses_synchronize_kwarg(monkeypatch):
     assert all(c[1] is not True for c in calls)
 
 
-def test_deploy_assets_migrates_existing_config_old(tmp_path, monkeypatch):
-    """Verify deploy_assets() migrates pre-existing config_old.json when config.json is absent."""
+@pytest.mark.parametrize("interrupted_boot", [False, True])
+def test_deploy_assets_migrates_existing_config_old(tmp_path, monkeypatch, interrupted_boot):
+    """Verify deploy_assets() migrates a pre-existing config_old.json, also when an interrupted
+    earlier migration left a factory config.json next to it."""
     import sys
     import types
 
+    import control
     from control import constants
 
+    monkeypatch.delattr(control, "frozen_root", raising=False)
     old_cfg = tmp_path / "config_old.json"
     new_cfg = tmp_path / "config.json"
     old_cfg.write_text(
         json.dumps({"serial": "CUSTOM-999", "wifi_login": {"ssid": "LabWiFi"}})
     )
+    if interrupted_boot:
+        new_cfg.write_text(json.dumps({"serial": "DEFAULT-000", "wifi_login": {"ssid": ""}}))
 
     class StubFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
         def find_spec(self, fullname, path, target=None):

@@ -149,23 +149,21 @@ def deploy_assets(overwrite=False):
         f"New firmware build detected ({current_build_id or 'first boot'}). Deploying assets..."
     )
 
-    # Back up active config to a temporary file (or reuse an existing config_old.json)
+    # Back up active config to a temporary file. An existing config_old.json means a previous
+    # migration was interrupted; config.json is then a factory copy and must not overwrite it.
     has_old_config = False
     try:
-        os.stat(CONFIG_FILE)
+        os.stat(CONFIG_OLD_FILE)
+        has_old_config = True
+        logger.info(f"Found existing {CONFIG_OLD_FILE} to migrate.")
+    except OSError:
         try:
+            os.stat(CONFIG_FILE)
             os.rename(CONFIG_FILE, CONFIG_OLD_FILE)
             has_old_config = True
             logger.info(
                 f"Moved {CONFIG_FILE} to {CONFIG_OLD_FILE} before asset extraction."
             )
-        except OSError:
-            pass
-    except OSError:
-        try:
-            os.stat(CONFIG_OLD_FILE)
-            has_old_config = True
-            logger.info(f"Found existing {CONFIG_OLD_FILE} to migrate.")
         except OSError:
             pass
 

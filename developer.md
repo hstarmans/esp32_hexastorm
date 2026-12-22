@@ -178,6 +178,12 @@ Except `/` (login/UI) and `/static/<path>`, all endpoints require a valid sessio
 | **Settings & OTA** | `GET/POST /api/settings`, `POST /api/settings/reset`, `GET /api/system/update/check`, `POST /api/system/update/apply` | Read/save config, factory reset, GitHub release check & direct-to-flash OTA |
 | **Camera & Calibration** | `GET /api/camera/snapshot`, `POST /api/camera/settings`, `/api/calibration/{save_camera_pos,move_to_camera,scan_visibility,show_bounds,calibrate,pattern_error,update_facets}` | OV2640 JPEG feed, exposure settings, target MPOS, FOV scan, dot preview, 2D calibration & verification |
 
+### Offline UI Libraries (`src/root/static/vendor/`)
+
+The UI loads no CDN assets, so it works on isolated networks, ESP32 access-point mode, and networks that block CDNs. Bootstrap, Alpine.js, htmx, and a Bootstrap Icons subset are stored pre-gzipped. `/static/<path>` serves `<path>.gz` with `Content-Encoding: gzip` when it exists. On the ESP32, `/static/vendor/` files are cached `max-age=31536000, immutable` because every name carries a version or content hash.
+
+Regenerate with `uv run vendor-assets` ([src/vendor_assets.py](src/vendor_assets.py)) after adding or removing a `bi-*` icon in the templates, or after bumping a library version and its `sha384` pin. The script verifies each download, subsets the icon font to the referenced icons, writes hashed `bootstrap-icons-<hash>.css.gz`/`.woff2`, removes stale files, and updates the link in `base_header.html`. `test_vendored_icon_subset_covers_templates` fails if a template uses an icon that is missing from the subset.
+
 ---
 
 ## Testing
