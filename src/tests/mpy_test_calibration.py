@@ -540,8 +540,12 @@ async def run_all_tests() -> None:
 
     # 2. Verify BaseLaserhead coordinates, state, errors, PWM, and SPI encoding
     lh = MockMicroPythonLaserhead(_SCANHEAD)
-    await lh.gotopoint([10.0, 5.0, 1.0], absolute=True, workspace=False)
-    assert abs(lh.mpos[0] - 10.0) < 1e-6 and abs(lh.mpos[1] - 5.0) < 1e-6
+    await lh.gotopoint([10.0, 5.0, -1.0], absolute=True, workspace=False)
+    assert (
+        abs(lh.mpos[0] - 10.0) < 1e-6
+        and abs(lh.mpos[1] - 5.0) < 1e-6
+        and abs(lh.mpos[2] + 1.0) < 1e-6
+    )
     await lh.set_workspace_zero([1, 1, 0])
     assert abs(lh.wpos[0]) < 1e-6 and abs(lh.wpos[1]) < 1e-6
     await lh.set_error("test error")
