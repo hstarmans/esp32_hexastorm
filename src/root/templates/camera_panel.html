@@ -347,6 +347,38 @@
                             return this.calibReport || $store.machine.calibration?.last_report;
                         },
 
+                        async runFocusSweepBtn() {
+                            if (this.isBusyTask) return;
+                            this.scanning = true;
+                            this.scanError = null;
+                            this.scanResult = null;
+                            try {
+                                const res = await api.runFocusSweep(0, 0.8, 0.2, true);
+                                if (res.status === 'started') {
+                                    this.pendingTask = 'focus_sweep';
+                                    if ($store.machine.calibration && res.calibration_status) {
+                                        $store.machine.calibration.task = res.calibration_status;
+                                    }
+                                    this.startStatusPoll();
+                                    return;
+                                }
+                                if (res.best_z_offset_mm !== null && res.best_z_offset_mm !== undefined) {
+                                    const astig = res.astigmatism_mm !== null && res.astigmatism_mm !== undefined
+                                        ? ` · astig ${res.astigmatism_mm >= 0 ? '+' : ''}${res.astigmatism_mm.toFixed(3)} mm`
+                                        : '';
+                                    this.scanResult = `Focus offset: ${res.best_z_offset_mm >= 0 ? '+' : ''}${res.best_z_offset_mm.toFixed(3)} mm${astig}`;
+                                } else {
+                                    this.scanResult = 'Focus sweep did not detect a valid beam curve';
+                                }
+                                refresh();
+                            } catch (err) {
+                                this.pendingTask = null;
+                                this.scanError = err.message || 'Focus sweep failed';
+                            } finally {
+                                this.scanning = false;
+                            }
+                        },
+
                         async runScan() {
                             if (this.isBusyTask) return;
                             this.scanning = true;
@@ -496,6 +528,8 @@
                             if (state === "done") {
                                 if (task.task === "scan_visibility") {
                                     scanResult = task.message || "Scan visibility complete";
+                                } else if (task.task === "focus_sweep") {
+                                    scanResult = task.message || "Focus sweep complete";
                                 } else if (task.task === "pattern_error") {
                                     calibReport = null;
                                     scanResult = task.message || "2D verification complete";
@@ -610,6 +644,18 @@
                                             x-show="!(scanning || (calibTask.running && calibTask.task === 'scan_visibility'))"></i>
                                         <span
                                             x-text="(scanning || (calibTask.running && calibTask.task === 'scan_visibility')) ? 'Scanning...' : 'Scan Visibility'"></span>
+                                    </button>
+
+                                    <button type="button"
+                                        class="btn btn-sm btn-outline-info flex-grow-1 py-1 d-flex align-items-center justify-content-center gap-1"
+                                        :disabled="isBusyTask" @click="runFocusSweepBtn()"
+                                        title="Sweep Z around current camera height with polygon spinning and fit beam waist parabola">
+                                        <span class="spinner-border spinner-border-sm me-1" role="status"
+                                            x-show="calibTask.running && calibTask.task === 'focus_sweep'"></span>
+                                        <i class="bi bi-bullseye"
+                                            x-show="!(calibTask.running && calibTask.task === 'focus_sweep')"></i>
+                                        <span
+                                            x-text="(calibTask.running && calibTask.task === 'focus_sweep') ? 'Sweeping...' : 'Focus Sweep'"></span>
                                     </button>
 
                                     <div class="input-group input-group-sm" style="width: auto;">

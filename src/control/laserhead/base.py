@@ -1194,10 +1194,25 @@ class BaseLaserhead:
             1.0 / repeat_factor, scanline_ticks
         )
 
+        sweep_events = []
         with open(self.get_job_path(fname), "rb") as f:  # noqa: SIM117, ASYNC230, in micropython this should be done
             if f.read(4) == b"HXP2":
                 sizes = f.read(8)
                 meta_len, png_len = struct.unpack("<II", sizes)
+                if meta_len > 0:
+                    try:
+                        meta = json.loads(f.read(meta_len).decode("utf-8"))
+                        raw_events = meta.get("sweep_events")
+                        if isinstance(raw_events, list):
+                            sweep_events = sorted(
+                                [e for e in raw_events if isinstance(e, dict)],
+                                key=lambda e: (
+                                    int(e.get("lane", 0)),
+                                    float(e.get("pos_mm", 0.0)),
+                                ),
+                            )
+                    except (ValueError, TypeError, KeyError) as exc:
+                        logger.warning(f"Ignoring invalid sweep_events metadata: {exc}")
                 f.seek(12 + meta_len + png_len)
             else:
                 f.seek(0)
@@ -1306,6 +1321,41 @@ class BaseLaserhead:
                 cur_lane = 0
                 cur_facet = 0
                 cancelled = False
+                z_modified = False
+
+                # Precompute per-lane sweep event triggers keyed by facet index.
+                sweep_by_lane = {}
+                if sweep_events:
+                    for ev in sweep_events:
+                        ev_lane = int(ev.get("lane", 0))
+                        ev_pos_mm = float(ev.get("pos_mm", 0.0))
+                        ev_facet = max(0, int(round(ev_pos_mm / mm_per_file_line)))
+                        sweep_by_lane.setdefault(ev_lane, []).append((ev_facet, ev))
+                    for ev_list in sweep_by_lane.values():
+                        ev_list.sort(key=lambda item: item[0])
+                    logger.info(
+                        f"Loaded {len(sweep_events)} sweep_events across {len(sweep_by_lane)} lane(s)."
+                    )
+
+                async def _apply_sweep_event(ev):
+                    nonlocal z_modified
+                    await self.wait_fifo_empty(timeout=60.0)
+                    if "z_offset_mm" in ev and ev["z_offset_mm"] is not None:
+                        target_z = start_z + float(ev["z_offset_mm"])
+                        dz = target_z - float(self.wpos[2])
+                        if abs(dz) > 1e-6:
+                            logger.info(
+                                f"Sweep Z move: offset={ev['z_offset_mm']} mm (dz={dz:.4f} mm)"
+                            )
+                            await self.gotopoint(
+                                [0, 0, dz], absolute=False, check_sensors=False
+                            )
+                            z_modified = True
+                    if "laserpower" in ev and ev["laserpower"] is not None:
+                        new_power = int(ev["laserpower"])
+                        logger.info(f"Sweep laserpower change: {new_power}")
+                        self.laser_current = new_power
+                        self.state["job"]["laserpower"] = new_power
 
                 try:
                     for lane in range(lanes):
@@ -1336,10 +1386,20 @@ class BaseLaserhead:
                         else:
                             logger.info("Start exposing forward lane.")
 
+                        lane_sweep = sweep_by_lane.get(lane, [])
+                        sweep_idx = 0
+
                         if repeat_factor == 1:
                             lines_chunk = self.cfg.hdl_cfg.lines_chunk
-                            for facet in range(0, facets_lane, lines_chunk):
+                            facet = 0
+                            while facet < facets_lane:
                                 cur_facet = facet
+                                while (
+                                    sweep_idx < len(lane_sweep)
+                                    and lane_sweep[sweep_idx][0] <= facet
+                                ):
+                                    await _apply_sweep_event(lane_sweep[sweep_idx][1])
+                                    sweep_idx += 1
                                 if facet % 1000 == 0:
                                     self._position[axis_idx] = lane_start_x + (
                                         direction_sign * facet * mm_per_file_line
@@ -1360,6 +1420,10 @@ class BaseLaserhead:
                                         cancelled = True
                                         break
                                 last_facet = min(facet + lines_chunk, facets_lane)
+                                if sweep_idx < len(lane_sweep):
+                                    next_ev_facet = lane_sweep[sweep_idx][0]
+                                    if next_ev_facet < last_facet:
+                                        last_facet = next_ev_facet
                                 to_read = last_facet - facet
                                 line_data = bytearray()
                                 for _ in range(to_read):
@@ -1381,9 +1445,16 @@ class BaseLaserhead:
                                         line_data,
                                         timeout=True,
                                     )
+                                facet = last_facet
                         else:
                             for facet in range(facets_lane):
                                 cur_facet = facet
+                                while (
+                                    sweep_idx < len(lane_sweep)
+                                    and lane_sweep[sweep_idx][0] <= facet
+                                ):
+                                    await _apply_sweep_event(lane_sweep[sweep_idx][1])
+                                    sweep_idx += 1
                                 if facet % 1000 == 0:
                                     self._position[axis_idx] = lane_start_x + (
                                         direction_sign * facet * mm_per_file_line
@@ -1453,12 +1524,12 @@ class BaseLaserhead:
         logger.info("Waiting for stopline to execute.")
         await self.wait_fifo_empty(timeout=60.0)
         await self.synchronize(False)
+        return_z = start_z if z_modified else float(self.wpos[2])
         logger.info(
-            f"Returning laser head to Laser Zero (WPOS {start_x}, {start_y})."
+            f"Returning laser head to Laser Zero (WPOS {start_x}, {start_y}, {return_z})."
         )
-        current_wpos_z = float(self.wpos[2])
         await self.gotopoint(
-            [start_x, start_y, current_wpos_z],
+            [start_x, start_y, return_z],
             absolute=True,
             workspace=True,
             check_sensors=False,

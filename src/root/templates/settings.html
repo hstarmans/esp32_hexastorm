@@ -83,6 +83,15 @@
 
                                 <h6 class="border-bottom border-secondary pb-2 mb-3">IP Configuration</h6>
 
+                                <div class="mb-3">
+                                    <label class="form-label small text-secondary mb-1">Device Hostname</label>
+                                    <input type="text" class="form-control bg-dark text-light border-secondary"
+                                        x-model="wifi_login.hostname" placeholder="hexastorm">
+                                    <div class="form-text text-secondary small">
+                                        Network name (e.g. <code>hexastorm</code> &rarr; <code>http://hexastorm.home</code>). Takes effect after reconnect or reboot.
+                                    </div>
+                                </div>
+
                                 <div class="form-check form-switch mb-3">
                                     <input class="form-check-input" type="checkbox" role="switch" id="staticIpToggle"
                                         x-model="wifi_login.static_enabled">

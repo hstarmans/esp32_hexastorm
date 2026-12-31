@@ -559,6 +559,7 @@ def test_static_files_and_path_traversal():
         assert res_gz.headers["Content-Encoding"] == "gzip"
         assert res_gz.headers["Content-Type"] == "text/css"
         assert res_gz.headers["Cache-Control"] == "max-age=0"
+        assert res_gz.body is not None
         assert gzip.decompress(res_gz.body).startswith(b"@charset")
 
     asyncio.run(run())

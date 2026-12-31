@@ -138,8 +138,14 @@ class CameraController:
             else int(self.settings.get("fb_count", 1))
         )
 
-        # Camera must be initialized immediately - it must not be None
-        self.init_camera()
+        # Try initializing the camera immediately, but never crash firmware boot
+        # if the camera is disconnected or unsupported (methods retry lazily).
+        try:
+            self.init_camera()
+        except Exception as exc:  # noqa: BLE001
+            self.cam = None
+            self.last_error = f"Camera init skipped at boot: {exc}"
+            logger.error(self.last_error)
 
     def reconfigure(
         self,

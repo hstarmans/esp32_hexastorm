@@ -208,6 +208,37 @@ document.addEventListener("alpine:init", () => {
         },
 
         /**
+         * Run camera Z-axis focus sweep (beam waist parabola fit)
+         * @param {number} [facet=0]
+         * @param {number} [zRangeMm=0.8]
+         * @param {number} [zStepMm=0.2]
+         * @param {boolean} [background=false]
+         * @returns {Promise<any>}
+         */
+        async runFocusSweep(facet = 0, zRangeMm = 0.8, zStepMm = 0.2, background = false) {
+            try {
+                const res = await fetch('/api/calibration/focus_sweep', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        facet,
+                        z_range_mm: zRangeMm,
+                        z_step_mm: zStepMm,
+                        background
+                    })
+                });
+                if (!res.ok) {
+                    const err = await res.text();
+                    throw new Error(err || `HTTP ${res.status}`);
+                }
+                return await res.json();
+            } catch (e) {
+                console.error("Focus sweep error:", e);
+                throw e;
+            }
+        },
+
+        /**
          * Toggle or configure dot preview ("Preview Dots")
          * @param {boolean} [enabled]
          * @param {string|number} [facet]
@@ -941,6 +972,47 @@ document.addEventListener("alpine:init", () => {
             return Boolean(this.fileMeta?.lane_correction);
         },
 
+        get hasResistMeta() {
+            return Boolean(this.fileMeta && 'positiveresist' in this.fileMeta);
+        },
+
+        get isPositiveResist() {
+            return Boolean(this.fileMeta?.positiveresist);
+        },
+
+        get isGrayscale() {
+            return Boolean(this.fileMeta?.grayscale);
+        },
+
+        get hasSweepEvents() {
+            return Array.isArray(this.fileMeta?.sweep_events) && this.fileMeta.sweep_events.length > 0;
+        },
+
+        get sweepHasLaserPower() {
+            if (!this.hasSweepEvents) return false;
+            return this.fileMeta.sweep_events.some((e) => e && e.laserpower !== undefined && e.laserpower !== null);
+        },
+
+        get sweepSummary() {
+            if (!this.hasSweepEvents) return '';
+            const evs = this.fileMeta.sweep_events;
+            const parts = [];
+            const zs = evs.map((e) => Number(e.z_offset_mm)).filter((v) => !Number.isNaN(v));
+            if (zs.length > 0) {
+                const zMin = Math.min(...zs);
+                const zMax = Math.max(...zs);
+                parts.push('Z ' + zMin.toFixed(2) + '..' + zMax.toFixed(2) + ' mm');
+            }
+            const ps = evs.map((e) => Number(e.laserpower)).filter((v) => !Number.isNaN(v));
+            if (ps.length > 0) {
+                const pMin = Math.min(...ps);
+                const pMax = Math.max(...ps);
+                parts.push('PWM ' + pMin + '..' + pMax);
+            }
+            parts.push(evs.length + ' steps');
+            return parts.join(' · ');
+        },
+
         get fileDimensionSummary() {
             const w = Number(this.fileMeta?.width_mm);
             const h = Number(this.fileMeta?.height_mm);
@@ -1318,7 +1390,7 @@ document.addEventListener("alpine:init", () => {
     Alpine.data("machineSettings", () => ({
         // Fully stubbed out so Alpine doesn't panic on initial render
         wifi_login: {
-            essid: '', ap_password: '', ssid: '', password: '',
+            hostname: '', essid: '', ap_password: '', ssid: '', password: '',
             static_enabled: false, static_ip: '', dnsmask: '', gateway_ip: '', primary_dns: ''
         },
         motors: {

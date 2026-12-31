@@ -73,6 +73,7 @@ __all__ = [
     "request_cancel_calibration",
     "rotate_dots_ulab",
     "run_facet_calibration",
+    "run_focus_sweep",
     "run_pattern_error",
     "run_scan_visibility",
     "set_bounds_preview",
@@ -674,6 +675,392 @@ async def _probe_visibility_in_session(
             bounds = [vis_run[0], vis_run[-1]]
 
     return bounds, captures, capture_ms_sum, avg_capture_ms
+
+
+def _fit_beam_waist_parabola(
+    z_vals: "list[float]", w_vals: "list[float]"
+) -> "dict | None":
+    """Fit ``w(z)^2 = c2*z^2 + c1*z + c0`` via 3x3 least squares.
+
+    Returns ``best_z_mm``, ``min_w_um``, and ``rayleigh_mm`` when a valid
+    upward-opening parabola (``c2 > 0``) is found, or ``None`` otherwise.
+    """
+    n = len(z_vals)
+    if n < 3 or n != len(w_vals):
+        return None
+    s0 = float(n)
+    s1 = s2 = s3 = s4 = 0.0
+    t0 = t1 = t2 = 0.0
+    for z, w in zip(z_vals, w_vals):
+        zf = float(z)
+        y = float(w) * float(w)
+        z2 = zf * zf
+        s1 += zf
+        s2 += z2
+        s3 += z2 * zf
+        s4 += z2 * z2
+        t0 += y
+        t1 += y * zf
+        t2 += y * z2
+
+    # Solve [[s4, s3, s2], [s3, s2, s1], [s2, s1, s0]] * [c2, c1, c0] = [t2, t1, t0]
+    mat = [
+        [s4, s3, s2, t2],
+        [s3, s2, s1, t1],
+        [s2, s1, s0, t0],
+    ]
+    for i in range(3):
+        pivot_row = max(range(i, 3), key=lambda r: abs(mat[r][i]))
+        if abs(mat[pivot_row][i]) < 1e-18:
+            return None
+        mat[i], mat[pivot_row] = mat[pivot_row], mat[i]
+        piv = mat[i][i]
+        for j in range(i, 4):
+            mat[i][j] /= piv
+        for r in range(3):
+            if r == i:
+                continue
+            factor = mat[r][i]
+            for j in range(i, 4):
+                mat[r][j] -= factor * mat[i][j]
+
+    c2, c1, c0 = mat[0][3], mat[1][3], mat[2][3]
+    if c2 <= 1e-12:
+        return None
+    best_z = -c1 / (2.0 * c2)
+    min_w2 = c0 - (c1 * c1) / (4.0 * c2)
+    if min_w2 <= 0.0:
+        return None
+    min_w = math.sqrt(min_w2)
+    rayleigh_mm = math.sqrt(min_w2 / c2)
+    return {
+        "best_z_mm": round(best_z, 4),
+        "min_w_um": round(min_w, 2),
+        "rayleigh_mm": round(rayleigh_mm, 4),
+    }
+
+
+def _measure_spot_widths_um(
+    frame,
+    dark_frame,
+    cx: float,
+    cy: float,
+    pixel_size_um: float = SVGA_PIXEL_SIZE_UM,
+    half_win: int = 24,
+) -> "dict | None":
+    """Compute intensity-weighted X/Y 1/e^2 beam diameters in um around ``(cx, cy)``."""
+    width = 800
+    height = 600
+    try:
+        shape = getattr(frame, "shape", None)
+        if shape is not None and len(shape) == 2:
+            height, width = int(shape[0]), int(shape[1])
+            is_2d = True
+        else:
+            is_2d = False
+    except Exception:  # noqa: BLE001
+        is_2d = False
+
+    def _px(buf, x, y):
+        if buf is None:
+            return 0
+        if is_2d:
+            return int(buf[y, x])
+        return int(buf[y * width + x])
+
+    icx = int(round(cx))
+    icy = int(round(cy))
+    x0 = max(0, icx - half_win)
+    x1 = min(width, icx + half_win + 1)
+    y0 = max(0, icy - half_win)
+    y1 = min(height, icy + half_win + 1)
+    if x1 <= x0 or y1 <= y0:
+        return None
+
+    peak = 0
+    for y in range(y0, y1):
+        for x in range(x0, x1):
+            v = _px(frame, x, y) - _px(dark_frame, x, y)
+            if v > peak:
+                peak = v
+    if peak < 15:
+        return None
+
+    thresh = max(10.0, peak * 0.12)
+    m0 = 0.0
+    mx = 0.0
+    my = 0.0
+    for y in range(y0, y1):
+        for x in range(x0, x1):
+            v = _px(frame, x, y) - _px(dark_frame, x, y)
+            if v > thresh:
+                vf = float(v)
+                m0 += vf
+                mx += vf * x
+                my += vf * y
+    if m0 <= 0.0:
+        return None
+
+    mean_x = mx / m0
+    mean_y = my / m0
+    vx = 0.0
+    vy = 0.0
+    for y in range(y0, y1):
+        for x in range(x0, x1):
+            v = _px(frame, x, y) - _px(dark_frame, x, y)
+            if v > thresh:
+                vf = float(v)
+                dx = x - mean_x
+                dy = y - mean_y
+                vx += vf * dx * dx
+                vy += vf * dy * dy
+
+    sigma_x = math.sqrt(max(0.0, vx / m0))
+    sigma_y = math.sqrt(max(0.0, vy / m0))
+    return {
+        "w_x_um": round(4.0 * sigma_x * pixel_size_um, 2),
+        "w_y_um": round(4.0 * sigma_y * pixel_size_um, 2),
+        "peak": int(peak),
+        "saturated": peak >= 245,
+    }
+
+
+async def run_focus_sweep(
+    laserhead,
+    camera,
+    facet: int = 0,
+    z_range_mm: float = 0.8,
+    z_step_mm: float = 0.2,
+    dot_width_mm: float = 0.04,
+    progress_callback=None,
+):
+    """Sweep Z around the current camera height with the polygon spinning.
+
+    Projects a single short dot per Z step (locked to one facet so facet-to-facet
+    offsets cannot smear the measured width), computes X/Y 1/e^2 diameters, and
+    fits ``w(z)^2`` parabolas to find ``z0_x``, ``z0_y``, and astigmatism.
+    """
+    _params, curve, scan_len = _get_optical_context(laserhead)
+    z_range_mm = max(0.1, float(z_range_mm))
+    z_step_mm = max(0.05, float(z_step_mm))
+
+    n_half = max(1, int(round(z_range_mm / z_step_mm)))
+    z_offsets = [round(i * z_step_mm, 4) for i in range(-n_half, n_half + 1)]
+
+    # Respect configured Z axis travel limits.
+    z_cfg = CONFIG.get("motors", {}).get("z", {})
+    z_min = float(z_cfg.get("min_mm", -50.0))
+    z_max = float(z_cfg.get("max_mm", 0.0))
+    start_z = float(laserhead.wpos[2])
+
+    vis = CONFIG.get("calibration", {}).get("visible_pixels")
+    if isinstance(vis, (list, tuple)) and len(vis) == 2:
+        u_px = 0.5 * (float(vis[0]) + float(vis[1]))
+    else:
+        u_px = 0.5 * float(scan_len)
+    u_mm = float(curve.px_to_u(u_px)) if hasattr(curve, "px_to_u") else (u_px * 0.005)
+    probe_events = make_tick_dot_events([u_mm], dot_width_mm=dot_width_mm, curve=curve)
+
+    owned_status = _begin_calibration_scope(
+        "focus_sweep", f"Running focus sweep ({len(z_offsets)} Z steps)..."
+    )
+    t_total_start = _ticks_ms()
+    samples: "list[dict]" = []
+    captures = 0
+    avg_capture_ms = 0.0
+
+    try:
+        await _disable_preview_if_active(laserhead)
+        await _start_scanhead_sync(laserhead)
+
+        with camera.analysis_mode(
+            frame_size=FrameSize.SVGA, pixel_format=PixelFormat.GRAYSCALE
+        ):
+            _check_cancelled()
+            _set_mock_camera(mock_laser_events=None, mock_laser_pattern=None)
+            await laserhead.enable_comp(laser0=False, laser1=False, polygon=False)
+            await asyncio.sleep(0.05)
+            dark_frame, dark_ms = _capture_dark_frame(camera)
+            avg_capture_ms = float(dark_ms)
+            await _yield_web()
+
+            for idx, z_off in enumerate(z_offsets):
+                _check_cancelled()
+                target_z = start_z + z_off
+                if target_z < z_min or target_z > z_max:
+                    logger.warning(
+                        f"Focus sweep skipping z_offset={z_off} mm (target_z={target_z:.3f} outside [{z_min}, {z_max}])"
+                    )
+                    continue
+
+                dz = target_z - float(laserhead.wpos[2])
+                if abs(dz) > 1e-6:
+                    await laserhead.gotopoint(
+                        [0, 0, dz], absolute=False, check_sensors=False
+                    )
+                await asyncio.sleep(0.05)
+
+                t_info: "dict[str, float | int]" = {}
+                frame = await project_and_capture_facet(
+                    laserhead,
+                    camera,
+                    events=probe_events,
+                    facet=facet,
+                    measured_capture_ms=avg_capture_ms,
+                    timing_out=t_info,
+                )
+                captures += 1
+                cap_ms = int(t_info.get("capture_ms", 0))
+                if cap_ms > 0:
+                    avg_capture_ms = 0.5 * (avg_capture_ms + float(cap_ms))
+
+                dots, _metrics = get_dots_ulab(
+                    frame,
+                    dark_frame=dark_frame,
+                    pixelsize=SVGA_PIXEL_SIZE_UM,
+                    min_diameter_um=CALIBRATION_MIN_DIAMETER_UM,
+                )
+                width_info = None
+                if dots.shape[0] >= 1:
+                    width_info = _measure_spot_widths_um(
+                        frame,
+                        dark_frame,
+                        cx=float(dots[0, 0]),
+                        cy=float(dots[0, 1]),
+                        pixel_size_um=SVGA_PIXEL_SIZE_UM,
+                    )
+                del frame
+                gc.collect()
+
+                entry: "dict" = {
+                    "z_offset_mm": z_off,
+                    "z_mm": round(target_z, 4),
+                }
+                if width_info is not None:
+                    entry.update(width_info)
+                else:
+                    entry["w_x_um"] = None
+                    entry["w_y_um"] = None
+                    entry["peak"] = 0
+                    entry["saturated"] = False
+                samples.append(entry)
+
+                pct = round(((idx + 1) / max(1, len(z_offsets))) * 100)
+                if owned_status:
+                    update_calibration_status(
+                        progress_pct=pct,
+                        step_current=idx + 1,
+                        step_total=len(z_offsets),
+                        message=f"Focus sweep step {idx + 1}/{len(z_offsets)} (Z {z_off:+.2f} mm)",
+                    )
+                if progress_callback is not None:
+                    progress_callback(pct, f"Focus sweep {idx + 1}/{len(z_offsets)}")
+                await _yield_web()
+
+        # Restore original Z height.
+        dz_back = start_z - float(laserhead.wpos[2])
+        if abs(dz_back) > 1e-6:
+            await laserhead.gotopoint(
+                [0, 0, dz_back], absolute=False, check_sensors=False
+            )
+
+        valid_x = [
+            (s["z_offset_mm"], s["w_x_um"])
+            for s in samples
+            if s.get("w_x_um") is not None and not s.get("saturated")
+        ]
+        valid_y = [
+            (s["z_offset_mm"], s["w_y_um"])
+            for s in samples
+            if s.get("w_y_um") is not None and not s.get("saturated")
+        ]
+
+        fit_x = _fit_beam_waist_parabola(
+            [p[0] for p in valid_x], [p[1] for p in valid_x]
+        )
+        fit_y = _fit_beam_waist_parabola(
+            [p[0] for p in valid_y], [p[1] for p in valid_y]
+        )
+
+        best_z_offset_mm = None
+        if fit_x and fit_y:
+            best_z_offset_mm = round(0.5 * (fit_x["best_z_mm"] + fit_y["best_z_mm"]), 4)
+        elif fit_x:
+            best_z_offset_mm = fit_x["best_z_mm"]
+        elif fit_y:
+            best_z_offset_mm = fit_y["best_z_mm"]
+        elif valid_x or valid_y:
+            # Fallback: minimum measured width sample.
+            pool = valid_x if valid_x else valid_y
+            best_z_offset_mm = round(min(pool, key=lambda p: p[1])[0], 4)
+
+        astigmatism_mm = (
+            round(fit_x["best_z_mm"] - fit_y["best_z_mm"], 4)
+            if (fit_x and fit_y)
+            else None
+        )
+        saturated_count = sum(1 for s in samples if s.get("saturated"))
+        total_ms = max(0, _ticks_diff(_ticks_ms(), t_total_start))
+
+        msg = (
+            f"Best Z offset: {best_z_offset_mm:+.3f} mm"
+            + (
+                f" (astig {astigmatism_mm:+.3f} mm)"
+                if astigmatism_mm is not None
+                else ""
+            )
+            + (f" · {saturated_count} sat" if saturated_count else "")
+            if best_z_offset_mm is not None
+            else f"No valid spot curve ({len(samples)} steps in {total_ms / 1000.0:.1f}s)"
+        )
+        if owned_status:
+            finish_calibration_status("done", msg)
+
+        return {
+            "status": "success",
+            "facet": facet,
+            "start_z_mm": round(start_z, 4),
+            "best_z_offset_mm": best_z_offset_mm,
+            "best_z_mm": (
+                round(start_z + best_z_offset_mm, 4)
+                if best_z_offset_mm is not None
+                else None
+            ),
+            "astigmatism_mm": astigmatism_mm,
+            "fit_x": fit_x,
+            "fit_y": fit_y,
+            "saturated_count": saturated_count,
+            "samples": samples,
+            "timing": {
+                "total_ms": total_ms,
+                "captures": captures,
+                "avg_capture_ms": round(avg_capture_ms, 1),
+            },
+        }
+    except CalibrationCancelled as exc:
+        try:
+            dz_back = start_z - float(laserhead.wpos[2])
+            if abs(dz_back) > 1e-6:
+                await laserhead.gotopoint(
+                    [0, 0, dz_back], absolute=False, check_sensors=False
+                )
+        except Exception:  # noqa: BLE001, S110
+            pass
+        if owned_status:
+            finish_calibration_status("cancelled", str(exc))
+        raise
+    except Exception as exc:
+        try:
+            dz_back = start_z - float(laserhead.wpos[2])
+            if abs(dz_back) > 1e-6:
+                await laserhead.gotopoint(
+                    [0, 0, dz_back], absolute=False, check_sensors=False
+                )
+        except Exception:  # noqa: BLE001, S110
+            pass
+        if owned_status:
+            finish_calibration_status("error", str(exc))
+        raise
 
 
 async def run_scan_visibility(

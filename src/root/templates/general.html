@@ -113,6 +113,14 @@
                                     <span class="badge bg-secondary font-monospace"
                                         x-text="(fileExposures || 1) + 'x'"></span>
                                     <span class="badge font-monospace"
+                                        x-show="hasResistMeta"
+                                        :class="isPositiveResist ? 'bg-info text-dark' : 'bg-secondary'"
+                                        x-text="isPositiveResist ? 'Positive resist' : 'Negative resist'"></span>
+                                    <span class="badge bg-primary font-monospace"
+                                        x-show="isGrayscale">Grayscale</span>
+                                    <span class="badge bg-warning text-dark font-monospace"
+                                        x-show="hasSweepEvents">Sweep</span>
+                                    <span class="badge font-monospace"
                                         :class="facetCorrectionOn ? 'bg-success' : 'bg-warning text-dark'"
                                         x-text="'Facets: ' + (facetCorrectionOn ? 'ON' : 'OFF')"></span>
                                     <span class="badge font-monospace"
@@ -121,6 +129,8 @@
                                 </div>
                             </div>
 
+                            <div x-show="hasSweepEvents" class="text-warning font-monospace mt-1"
+                                style="font-size: 0.72rem;" x-text="'Sweep: ' + sweepSummary"></div>
                             <div x-show="fileFacetSummary" class="text-info font-monospace mt-1"
                                 style="font-size: 0.72rem;" x-text="'Facets: ' + fileFacetSummary"></div>
                             <div x-show="fileLaneSummary" class="text-info font-monospace mt-1"
@@ -136,7 +146,11 @@
                             <div :class="canEditAdvancedSettings ? 'col-6' : 'col-12'">
                                 <label for="laserpower" class="form-label text-muted small">Laser Power (PWM)</label>
                                 <input id="laserpower" class="form-control bg-black text-light border-secondary"
-                                    type="number" x-model="laserPower" min="50" max="150" />
+                                    type="number" x-model="laserPower" min="50" max="150"
+                                    :disabled="sweepHasLaserPower" />
+                                <div class="form-text text-warning small" x-show="sweepHasLaserPower" x-cloak>
+                                    Controlled by embedded sweep events.
+                                </div>
                             </div>
                             <div class="col-6" x-show="canEditAdvancedSettings" x-cloak>
                                 <label for="exposureperline" class="form-label text-muted small">Exposure/Line</label>

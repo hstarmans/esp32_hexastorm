@@ -23,6 +23,7 @@ from .calibration import (
     is_calibration_running,
     request_cancel_calibration,
     run_facet_calibration,
+    run_focus_sweep,
     run_pattern_error,
     run_scan_visibility,
     set_bounds_preview,
@@ -1601,6 +1602,41 @@ async def api_calibrate_facets(request, session):
 
     try:
         return await _run_calibration_managed("calibrate", _run)
+    except CalibrationCancelled as exc:
+        return {"error": str(exc)}, 409
+    except Exception as e:  # noqa: BLE001
+        return {"error": str(e)}, 500
+
+
+@app.post("/api/calibration/focus_sweep")
+@with_session
+async def api_focus_sweep(request, session):
+    """Run a camera Z-axis focus sweep to measure beam waist curve."""
+    data = request.json or {}
+    facet = int(data.get("facet", 0))
+    z_range_mm = float(data.get("z_range_mm", 0.8))
+    z_step_mm = float(data.get("z_step_mm", 0.2))
+    dot_width_mm = float(data.get("dot_width_mm", 0.04))
+    background = bool(data.get("background", False))
+
+    def _run(cb):
+        return run_focus_sweep(
+            laserhead=laserhead,
+            camera=camera,
+            facet=facet,
+            z_range_mm=z_range_mm,
+            z_step_mm=z_step_mm,
+            dot_width_mm=dot_width_mm,
+            progress_callback=cb,
+        )
+
+    bg_resp = _execute_calibration("focus_sweep", _run, background=background)
+    if bg_resp is not None:
+        await laserhead.notify_listeners()
+        return bg_resp
+
+    try:
+        return await _run_calibration_managed("focus_sweep", _run)
     except CalibrationCancelled as exc:
         return {"error": str(exc)}, 409
     except Exception as e:  # noqa: BLE001

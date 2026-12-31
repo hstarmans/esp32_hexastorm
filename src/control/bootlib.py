@@ -342,6 +342,13 @@ async def connect_wifi(force=False, create_ap=True):
     _disable_wifi_powersave(wlan)
 
     wifi_login = constants.CONFIG.get("wifi_login", {})
+    hostname = str(wifi_login.get("hostname", "hexastorm")).strip() or "hexastorm"
+    if hasattr(network, "hostname"):
+        try:
+            network.hostname(hostname)
+            logger.info(f"Network hostname set to {hostname}")
+        except (OSError, ValueError) as e:
+            logger.warning(f"Failed to set network hostname '{hostname}': {e}")
 
     if not wlan.isconnected() or force:
         if wifi_login.get("static_enabled", False):
@@ -451,11 +458,29 @@ def check_crash_loop_rtc():
 
 
 def mark_boot_successfull():
-    """Clear the crash counter."""
+    """Clear the RTC crash counter."""
     global SAFE_MODE
     machine.RTC().memory(b"0")
     SAFE_MODE = False
     logger.info("System stable. RTC boot counter reset to 0.")
+
+
+@wrapper_esp32(res=True)
+def cancel_ota_rollback() -> bool:
+    """Confirm the running OTA image is valid and prevent bootloader rollback.
+
+    Call this explicitly over WebREPL (or after verifying Wi-Fi, HTTP, and
+    WebREPL are healthy) so a bad OTA update can still auto-rollback on reboot.
+    """
+    try:
+        import ota.rollback
+
+        ota.rollback.cancel()
+        logger.info("OTA rollback cancelled: running firmware marked valid.")
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.error(f"Failed to cancel OTA rollback: {exc}")
+        return False
 
 
 @wrapper_esp32()
