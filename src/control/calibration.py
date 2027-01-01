@@ -1107,22 +1107,22 @@ def _compute_focus_measures(
             c = _px(x, y)
             if c > peak:
                 peak = c
-            l = _px(x - step, y)
-            r = _px(x + step, y)
-            u = _px(x, y - step)
-            d = _px(x, y + step)
+            left = _px(x - step, y)
+            right = _px(x + step, y)
+            up = _px(x, y - step)
+            down = _px(x, y + step)
             ul = _px(x - step, y - step)
             ur = _px(x + step, y - step)
             dl = _px(x - step, y + step)
             dr = _px(x + step, y + step)
 
             # Modified Laplacian (LAP2) with separate X and Y kernels [-1, 2, -1].
-            sum_lx += abs(2.0 * c - l - r)
-            sum_ly += abs(2.0 * c - u - d)
+            sum_lx += abs(2.0 * c - left - right)
+            sum_ly += abs(2.0 * c - up - down)
 
             # Tenengrad (TENG) Sobel gradients in X and Y.
-            gx = (-ul + ur) + 2.0 * (-l + r) + (-dl + dr)
-            gy = (-ul - 2.0 * u - ur) + (dl + 2.0 * d + dr)
+            gx = (-ul + ur) + 2.0 * (-left + right) + (-dl + dr)
+            gy = (-ul - 2.0 * up - ur) + (dl + 2.0 * down + dr)
             sum_tx += gx * gx
             sum_ty += gy * gy
             count += 1

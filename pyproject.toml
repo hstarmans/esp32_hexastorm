@@ -46,6 +46,11 @@ extend-exclude = [
     "deps",
 ]
 
+[tool.ruff.lint]
+# Pin classic pycodestyle/pyflakes defaults so ruff upgrades do not break CI on
+# MicroPython-specific idioms (e.g. quoted type annotations without future import).
+select = ["E4", "E7", "E9", "F"]
+
 [tool.ruff.format]
 quote-style = "double"
 
