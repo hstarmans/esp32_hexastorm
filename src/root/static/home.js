@@ -208,14 +208,15 @@ document.addEventListener("alpine:init", () => {
         },
 
         /**
-         * Run camera Z-axis focus sweep (beam waist parabola fit)
+         * Run camera Z-axis focus sweep (optional coarse hill-climb + beam waist parabola fit)
          * @param {number} [facet=0]
          * @param {number} [zRangeMm=0.8]
          * @param {number} [zStepMm=0.2]
          * @param {boolean} [background=false]
+         * @param {number} [coarseRangeMm=0.0]
          * @returns {Promise<any>}
          */
-        async runFocusSweep(facet = 0, zRangeMm = 0.8, zStepMm = 0.2, background = false) {
+        async runFocusSweep(facet = 0, zRangeMm = 0.8, zStepMm = 0.2, background = false, coarseRangeMm = 0.0) {
             try {
                 const res = await fetch('/api/calibration/focus_sweep', {
                     method: 'POST',
@@ -224,6 +225,7 @@ document.addEventListener("alpine:init", () => {
                         facet,
                         z_range_mm: zRangeMm,
                         z_step_mm: zStepMm,
+                        coarse_range_mm: coarseRangeMm,
                         background
                     })
                 });

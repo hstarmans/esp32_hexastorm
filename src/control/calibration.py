@@ -677,12 +677,78 @@ async def _probe_visibility_in_session(
     return bounds, captures, capture_ms_sum, avg_capture_ms
 
 
+def _build_focus_sweep_offsets(
+    start_z: float,
+    z_range_mm: float,
+    z_step_mm: float,
+    z_min: float,
+    z_max: float,
+) -> "tuple[list[float], bool, bool, bool]":
+    """Build Z offsets around ``start_z`` clamped to ``[z_min, z_max]``.
+
+    When one side hits a travel limit, extends the opposite side (still within
+    ``[z_min, z_max]``) so we preserve as many samples as possible for fitting.
+    Returns ``(z_offsets, truncated_low, truncated_high, shifted)``.
+    """
+    n_half = max(1, int(round(z_range_mm / z_step_mm)))
+    desired_count = 2 * n_half + 1
+    tol = 1e-6
+
+    indices: "list[int]" = []
+    truncated_low = False
+    truncated_high = False
+    for i in range(-n_half, n_half + 1):
+        target_z = start_z + i * z_step_mm
+        if target_z < z_min - tol:
+            truncated_low = True
+        elif target_z > z_max + tol:
+            truncated_high = True
+        else:
+            indices.append(i)
+
+    shifted = False
+    if len(indices) < desired_count:
+        next_up = n_half + 1
+        next_down = -n_half - 1
+        can_up = True
+        can_down = True
+        while len(indices) < desired_count and (can_up or can_down):
+            added = False
+            if truncated_low and can_up:
+                if start_z + next_up * z_step_mm <= z_max + tol:
+                    indices.append(next_up)
+                    next_up += 1
+                    shifted = True
+                    added = True
+                else:
+                    can_up = False
+            if len(indices) >= desired_count:
+                break
+            if truncated_high and can_down:
+                if start_z + next_down * z_step_mm >= z_min - tol:
+                    indices.append(next_down)
+                    next_down -= 1
+                    shifted = True
+                    added = True
+                else:
+                    can_down = False
+            if not added:
+                break
+
+    indices.sort()
+    offsets = [round(i * z_step_mm, 4) for i in indices]
+    return offsets, truncated_low, truncated_high, shifted
+
+
 def _fit_beam_waist_parabola(
-    z_vals: "list[float]", w_vals: "list[float]"
+    z_vals: "list[float]",
+    w_vals: "list[float]",
+    wavelength_nm: "float | None" = None,
 ) -> "dict | None":
     """Fit ``w(z)^2 = c2*z^2 + c1*z + c0`` via 3x3 least squares.
 
-    Returns ``best_z_mm``, ``min_w_um``, and ``rayleigh_mm`` when a valid
+    Returns ``best_z_mm``, ``min_w_um``, ``rayleigh_mm``, ``divergence_mrad``,
+    ``r2``, ``rmse_um``, optional ``m2``, and parabola coefficients when a valid
     upward-opening parabola (``c2 > 0``) is found, or ``None`` otherwise.
     """
     n = len(z_vals)
@@ -733,11 +799,119 @@ def _fit_beam_waist_parabola(
         return None
     min_w = math.sqrt(min_w2)
     rayleigh_mm = math.sqrt(min_w2 / c2)
+    divergence_mrad = math.sqrt(c2)
+
+    y_mean = t0 / s0
+    ss_res = 0.0
+    ss_tot = 0.0
+    se_w = 0.0
+    for z, w in zip(z_vals, w_vals):
+        zf = float(z)
+        wf = float(w)
+        y = wf * wf
+        y_pred = c2 * zf * zf + c1 * zf + c0
+        diff_y = y - y_pred
+        ss_res += diff_y * diff_y
+        diff_m = y - y_mean
+        ss_tot += diff_m * diff_m
+        w_pred = math.sqrt(max(0.0, y_pred))
+        diff_w = wf - w_pred
+        se_w += diff_w * diff_w
+    r2 = 1.0 - (ss_res / ss_tot) if ss_tot > 1e-12 else 1.0
+    rmse_um = math.sqrt(se_w / s0)
+
+    m2 = None
+    if wavelength_nm is not None and wavelength_nm > 0.0:
+        m2 = (math.pi * min_w * divergence_mrad) / (4.0 * float(wavelength_nm))
+
     return {
         "best_z_mm": round(best_z, 4),
         "min_w_um": round(min_w, 2),
         "rayleigh_mm": round(rayleigh_mm, 4),
+        "divergence_mrad": round(divergence_mrad, 2),
+        "m2": round(m2, 2) if m2 is not None else None,
+        "r2": round(r2, 4),
+        "rmse_um": round(rmse_um, 2),
+        "c2": round(c2, 6),
+        "c1": round(c1, 6),
+        "c0": round(c0, 4),
     }
+
+
+def _eval_parabola_w_um(fit: "dict | None", z_offset_mm: float) -> "float | None":
+    """Evaluate fitted ``w(z)`` diameter in um at ``z_offset_mm``."""
+    if not fit:
+        return None
+    val = (
+        float(fit["c2"]) * z_offset_mm * z_offset_mm
+        + float(fit["c1"]) * z_offset_mm
+        + float(fit["c0"])
+    )
+    if val <= 0.0:
+        return None
+    return round(math.sqrt(val), 2)
+
+
+def _format_focus_sweep_message(result: dict) -> str:
+    """Build a concise human-readable summary for focus sweep status/UI."""
+    best_off = result.get("best_z_offset_mm")
+    timing = result.get("timing") or {}
+    elapsed_s = float(timing.get("total_ms", 0)) / 1000.0
+    captures = int(timing.get("captures", 0))
+    if result.get("coarse_status") == "no_signal":
+        return f"Focus sweep failed: no laser signal detected ({captures} frames in {elapsed_s:.1f}s)"
+    if best_off is None:
+        return f"Focus sweep: fit failed · no valid spot ({captures} frames in {elapsed_s:.1f}s)"
+
+    best_z = result.get("best_z_mm")
+    z_label = (
+        f"focus {best_z:.3f} mm ({best_off:+.3f})"
+        if best_z is not None
+        else f"Z {best_off:+.3f} mm"
+    )
+    parts = [f"Focus sweep complete: {z_label}"]
+    coarse_status = result.get("coarse_status")
+    if coarse_status == "max_steps":
+        parts.append("seek hit max steps")
+    elif coarse_status == "limit_hit":
+        parts.append("seek hit Z limit")
+    fit_x = result.get("fit_x")
+    fit_y = result.get("fit_y")
+    if fit_x and fit_y:
+        parts.append(f"spot {fit_x['min_w_um']:.1f}×{fit_y['min_w_um']:.1f} µm")
+        if fit_x.get("m2") is not None and fit_y.get("m2") is not None:
+            parts.append(f"M² ~{fit_x['m2']:.1f}×{fit_y['m2']:.1f}")
+        r2_min = min(float(fit_x.get("r2", 0.0)), float(fit_y.get("r2", 0.0)))
+        parts.append(f"R² {r2_min:.3f}")
+    elif fit_x:
+        m2_s = f" · M² ~{fit_x['m2']:.1f}" if fit_x.get("m2") is not None else ""
+        parts.append(
+            f"spot X {fit_x['min_w_um']:.1f} µm (Y fit failed){m2_s} · R² {fit_x.get('r2', 0.0):.3f}"
+        )
+    elif fit_y:
+        m2_s = f" · M² ~{fit_y['m2']:.1f}" if fit_y.get("m2") is not None else ""
+        parts.append(
+            f"spot Y {fit_y['min_w_um']:.1f} µm (X fit failed){m2_s} · R² {fit_y.get('r2', 0.0):.3f}"
+        )
+    else:
+        parts.append("spot fit failed")
+
+    astig = result.get("astigmatism_mm")
+    if astig is not None:
+        parts.append(f"astig {astig:+.3f} mm")
+    if result.get("shifted"):
+        side = "min" if result.get("truncated_low") else "max"
+        parts.append(f"shifted ({side} Z limit)")
+    elif result.get("truncated_low") or result.get("truncated_high"):
+        parts.append("truncated at Z limit")
+    sat = int(result.get("saturated_count", 0))
+    if sat:
+        parts.append(f"{sat} sat")
+    clip = int(result.get("clipped_count", 0))
+    if clip:
+        parts.append(f"{clip} clip")
+    parts.append(f"{captures} frames in {elapsed_s:.1f}s")
+    return " · ".join(parts)
 
 
 def _measure_spot_widths_um(
@@ -790,6 +964,7 @@ def _measure_spot_widths_um(
     m0 = 0.0
     mx = 0.0
     my = 0.0
+    clipped = False
     for y in range(y0, y1):
         for x in range(x0, x1):
             v = _px(frame, x, y) - _px(dark_frame, x, y)
@@ -798,6 +973,8 @@ def _measure_spot_widths_um(
                 m0 += vf
                 mx += vf * x
                 my += vf * y
+                if x == x0 or x == x1 - 1 or y == y0 or y == y1 - 1:
+                    clipped = True
     if m0 <= 0.0:
         return None
 
@@ -805,6 +982,7 @@ def _measure_spot_widths_um(
     mean_y = my / m0
     vx = 0.0
     vy = 0.0
+    vxy = 0.0
     for y in range(y0, y1):
         for x in range(x0, x1):
             v = _px(frame, x, y) - _px(dark_frame, x, y)
@@ -814,12 +992,153 @@ def _measure_spot_widths_um(
                 dy = y - mean_y
                 vx += vf * dx * dx
                 vy += vf * dy * dy
+                vxy += vf * dx * dy
 
-    sigma_x = math.sqrt(max(0.0, vx / m0))
-    sigma_y = math.sqrt(max(0.0, vy / m0))
+    cov_x = max(0.0, vx / m0)
+    cov_y = max(0.0, vy / m0)
+    cov_xy = vxy / m0
+    sigma_x = math.sqrt(cov_x)
+    sigma_y = math.sqrt(cov_y)
+    disc = math.sqrt((cov_x - cov_y) * (cov_x - cov_y) + 4.0 * cov_xy * cov_xy)
+    lam_major = max(0.0, 0.5 * (cov_x + cov_y + disc))
+    lam_minor = max(0.0, 0.5 * (cov_x + cov_y - disc))
+    angle_deg = 0.5 * math.atan2(2.0 * cov_xy, cov_x - cov_y) * (180.0 / math.pi)
     return {
         "w_x_um": round(4.0 * sigma_x * pixel_size_um, 2),
         "w_y_um": round(4.0 * sigma_y * pixel_size_um, 2),
+        "w_major_um": round(4.0 * math.sqrt(lam_major) * pixel_size_um, 2),
+        "w_minor_um": round(4.0 * math.sqrt(lam_minor) * pixel_size_um, 2),
+        "angle_deg": round(angle_deg, 1),
+        "peak": int(peak),
+        "saturated": peak >= 245,
+        "clipped": clipped,
+    }
+
+
+def _compute_focus_measures(
+    frame,
+    dark_frame=None,
+    cx: "float | None" = None,
+    cy: "float | None" = None,
+    half_win: int = 32,
+    stride: int = 1,
+) -> dict:
+    """Compute Modified Laplacian (LAPM / LAP2) and Tenengrad (TENG) focus scores.
+
+    Based on:
+        Pertuz, S., Puig, D., & Garcia, M. A. (2013).
+        "Analysis of focus measure operators for shape-from-focus."
+        Pattern Recognition, 46(5), 1415-1432 (preprint 2012).
+
+    Unlike D4sigma width fitting, these operators need no spot segmentation or
+    thresholding, so they remain usable far out of focus during a coarse search.
+    Both X and Y components are computed separately (so astigmatism can be seen
+    and fixing the 1D transpose / duplicate Sobel-X bugs in simple scripts).
+    """
+    width = 800
+    height = 600
+    try:
+        shape = getattr(frame, "shape", None)
+        if shape is not None and len(shape) == 2:
+            height, width = int(shape[0]), int(shape[1])
+            is_2d = True
+        else:
+            is_2d = False
+    except Exception:  # noqa: BLE001
+        is_2d = False
+
+    def _px(x: int, y: int) -> float:
+        if is_2d:
+            v = int(frame[y, x])
+            if dark_frame is not None:
+                v -= int(dark_frame[y, x])
+        else:
+            idx = y * width + x
+            v = int(frame[idx])
+            if dark_frame is not None:
+                v -= int(dark_frame[idx])
+        return float(v) if v > 0 else 0.0
+
+    # If no dot center was detected (e.g. badly defocused), locate the brightest
+    # region with a 4x4 coarse scan so small ~4 px spots are much less likely to
+    # fall between grid points while staying fast on ESP32.
+    if cx is None or cy is None:
+        best_v = -1.0
+        best_x = width // 2
+        best_y = height // 2
+        for y in range(2, height - 2, 4):
+            for x in range(2, width - 2, 4):
+                v = _px(x, y)
+                if v > best_v:
+                    best_v = v
+                    best_x = x
+                    best_y = y
+        cx = float(best_x)
+        cy = float(best_y)
+
+    step = max(1, int(stride))
+    icx = int(round(cx))
+    icy = int(round(cy))
+    x0 = max(step, icx - half_win)
+    x1 = min(width - step, icx + half_win + 1)
+    y0 = max(step, icy - half_win)
+    y1 = min(height - step, icy + half_win + 1)
+
+    if x1 <= x0 or y1 <= y0:
+        return {
+            "lapm_x": 0.0,
+            "lapm_y": 0.0,
+            "lapm": 0.0,
+            "teng_x": 0.0,
+            "teng_y": 0.0,
+            "teng": 0.0,
+            "peak": 0,
+            "saturated": False,
+        }
+
+    sum_lx = 0.0
+    sum_ly = 0.0
+    sum_tx = 0.0
+    sum_ty = 0.0
+    peak = 0.0
+    count = 0
+    for y in range(y0, y1, step):
+        for x in range(x0, x1, step):
+            c = _px(x, y)
+            if c > peak:
+                peak = c
+            l = _px(x - step, y)
+            r = _px(x + step, y)
+            u = _px(x, y - step)
+            d = _px(x, y + step)
+            ul = _px(x - step, y - step)
+            ur = _px(x + step, y - step)
+            dl = _px(x - step, y + step)
+            dr = _px(x + step, y + step)
+
+            # Modified Laplacian (LAP2) with separate X and Y kernels [-1, 2, -1].
+            sum_lx += abs(2.0 * c - l - r)
+            sum_ly += abs(2.0 * c - u - d)
+
+            # Tenengrad (TENG) Sobel gradients in X and Y.
+            gx = (-ul + ur) + 2.0 * (-l + r) + (-dl + dr)
+            gy = (-ul - 2.0 * u - ur) + (dl + 2.0 * d + dr)
+            sum_tx += gx * gx
+            sum_ty += gy * gy
+            count += 1
+
+    inv = 1.0 / max(1, count)
+    lapm_x = sum_lx * inv
+    lapm_y = sum_ly * inv
+    teng_x = sum_tx * inv
+    teng_y = sum_ty * inv
+    return {
+        "lapm_x": round(lapm_x, 3),
+        "lapm_y": round(lapm_y, 3),
+        "lapm": round(lapm_x + lapm_y, 3),
+        "teng_x": round(teng_x, 1),
+        "teng_y": round(teng_y, 1),
+        "teng": round(teng_x + teng_y, 1),
         "peak": int(peak),
         "saturated": peak >= 245,
     }
@@ -832,26 +1151,50 @@ async def run_focus_sweep(
     z_range_mm: float = 0.8,
     z_step_mm: float = 0.2,
     dot_width_mm: float = 0.04,
+    wavelength_nm: "float | None" = 405.0,
+    coarse_range_mm: float = 0.0,
     progress_callback=None,
 ):
     """Sweep Z around the current camera height with the polygon spinning.
 
-    Projects a single short dot per Z step (locked to one facet so facet-to-facet
-    offsets cannot smear the measured width), computes X/Y 1/e^2 diameters, and
-    fits ``w(z)^2`` parabolas to find ``z0_x``, ``z0_y``, and astigmatism.
+    When ``coarse_range_mm > 0``, first runs an adaptive hill-climb autofocus
+    pass maximizing the Tenengrad (TENG) focus measure (Pertuz et al., 2013,
+    Pattern Recognition 46(5), 1415-1432) so badly defocused heads are brought
+    into range before the fine sweep.
+
+    Then projects a single short dot per Z step (locked to one facet so
+    facet-to-facet offsets cannot smear the measured width), computes X/Y 1/e^2
+    diameters plus LAPM/TENG sharpness scores, and fits ``w(z)^2`` parabolas
+    to find ``z0_x``, ``z0_y``, astigmatism, ``R^2``, ``RMSE``, divergence, and
+    optional ``M^2`` estimate.
     """
     _params, curve, scan_len = _get_optical_context(laserhead)
     z_range_mm = max(0.1, float(z_range_mm))
     z_step_mm = max(0.05, float(z_step_mm))
+    coarse_range_mm = max(0.0, float(coarse_range_mm))
 
-    n_half = max(1, int(round(z_range_mm / z_step_mm)))
-    z_offsets = [round(i * z_step_mm, 4) for i in range(-n_half, n_half + 1)]
-
-    # Respect configured Z axis travel limits.
+    # Respect configured Z axis travel limits (machine coordinates); extend
+    # opposite side when clamped.
     z_cfg = CONFIG.get("motors", {}).get("z", {})
     z_min = float(z_cfg.get("min_mm", -50.0))
     z_max = float(z_cfg.get("max_mm", 0.0))
-    start_z = float(laserhead.wpos[2])
+    orig_mpos = list(getattr(laserhead, "mpos", laserhead.wpos))
+    start_z = float(orig_mpos[2])
+    prev_steppers = bool(getattr(laserhead, "enable_steppers", False))
+
+    async def _move_z(target_z_mm: float) -> None:
+        cur_mpos = list(getattr(laserhead, "mpos", laserhead.wpos))
+        if abs(target_z_mm - float(cur_mpos[2])) <= 1e-6:
+            return
+        laserhead.enable_steppers = True
+        await laserhead.gotopoint(
+            position=[orig_mpos[0], orig_mpos[1], float(target_z_mm)],
+            absolute=True,
+            workspace=False,
+            check_sensors=False,
+        )
+        if hasattr(laserhead, "wait_fifo_empty"):
+            await laserhead.wait_fifo_empty()
 
     vis = CONFIG.get("calibration", {}).get("visible_pixels")
     if isinstance(vis, (list, tuple)) and len(vis) == 2:
@@ -862,14 +1205,25 @@ async def run_focus_sweep(
     probe_events = make_tick_dot_events([u_mm], dot_width_mm=dot_width_mm, curve=curve)
 
     owned_status = _begin_calibration_scope(
-        "focus_sweep", f"Running focus sweep ({len(z_offsets)} Z steps)..."
+        "focus_sweep",
+        "Running coarse autofocus + focus sweep..."
+        if coarse_range_mm > 0.0
+        else "Running focus sweep...",
     )
     t_total_start = _ticks_ms()
     samples: "list[dict]" = []
+    coarse_samples: "list[dict]" = []
+    coarse_status: "str | None" = None
     captures = 0
     avg_capture_ms = 0.0
+    sweep_center_z = start_z
+    z_offsets: "list[float]" = []
+    truncated_low = False
+    truncated_high = False
+    shifted = False
 
     try:
+        laserhead.enable_steppers = True
         await _disable_preview_if_active(laserhead)
         await _start_scanhead_sync(laserhead)
 
@@ -884,20 +1238,214 @@ async def run_focus_sweep(
             avg_capture_ms = float(dark_ms)
             await _yield_web()
 
+            # Stage 1 (optional): adaptive hill-climb autofocus maximizing
+            # Tenengrad (TENG) from Pertuz et al. (2013), Pattern Recognition
+            # 46(5), 1415-1432. Mimics tuning by hand: probe +/- step, keep
+            # walking in the improving direction until TENG drops, then run
+            # the fine D4sigma parabola sweep around that peak.
+            if coarse_range_mm > 0.0:
+                climb_step = max(0.3, min(0.8, coarse_range_mm * 0.25))
+                max_climb_evals = 10
+                lo_lim = max(z_min, start_z - coarse_range_mm)
+                hi_lim = min(z_max, start_z + coarse_range_mm)
+
+                def _climb_score(entry_c: dict) -> float:
+                    # Down-weight saturated plateaus so clipping doesn't beat
+                    # true sharp focus.
+                    return float(entry_c["teng"]) * (
+                        0.25 if entry_c["saturated"] else 1.0
+                    )
+
+                async def _eval_coarse(z_pos: float) -> dict:
+                    nonlocal captures, avg_capture_ms
+                    _check_cancelled()
+                    await _move_z(z_pos)
+                    await asyncio.sleep(0.05)
+                    t_info_c: "dict[str, float | int]" = {}
+                    frame_c = await project_and_capture_facet(
+                        laserhead,
+                        camera,
+                        events=probe_events,
+                        facet=facet,
+                        measured_capture_ms=avg_capture_ms,
+                        timing_out=t_info_c,
+                    )
+                    captures += 1
+                    cap_ms_c = int(t_info_c.get("capture_ms", 0))
+                    if cap_ms_c > 0:
+                        avg_capture_ms = 0.5 * (avg_capture_ms + float(cap_ms_c))
+                    # Use get_dots_ulab first so small ~4 px spots are never
+                    # missed between coarse grid points.
+                    c_dots, _ = get_dots_ulab(
+                        frame_c,
+                        dark_frame=dark_frame,
+                        pixelsize=SVGA_PIXEL_SIZE_UM,
+                        min_diameter_um=CALIBRATION_MIN_DIAMETER_UM,
+                    )
+                    c_cx = float(c_dots[0, 0]) if c_dots.shape[0] >= 1 else None
+                    c_cy = float(c_dots[0, 1]) if c_dots.shape[0] >= 1 else None
+                    c_width = None
+                    if c_cx is not None and c_cy is not None:
+                        c_width = _measure_spot_widths_um(
+                            frame_c,
+                            dark_frame,
+                            cx=c_cx,
+                            cy=c_cy,
+                            pixel_size_um=SVGA_PIXEL_SIZE_UM,
+                        )
+                    fm = _compute_focus_measures(
+                        frame_c,
+                        dark_frame=dark_frame,
+                        cx=c_cx,
+                        cy=c_cy,
+                        half_win=32 if c_cx is not None else 48,
+                        stride=1 if c_cx is not None else 2,
+                    )
+                    del frame_c
+                    gc.collect()
+                    c_entry = {
+                        "z_mm": round(z_pos, 4),
+                        "z_offset_mm": round(z_pos - start_z, 4),
+                    }
+                    c_entry.update(fm)
+                    if c_width is not None:
+                        c_entry["w_x_um"] = c_width["w_x_um"]
+                        c_entry["w_y_um"] = c_width["w_y_um"]
+                    coarse_samples.append(c_entry)
+                    score = fm["teng"]
+                    logger.info(
+                        f"Coarse seek Z={z_pos:.3f} mm (off {z_pos - start_z:+.2f}): "
+                        f"TENG={score:.1f} LAPM={fm['lapm']:.3f} peak={fm['peak']}"
+                        + (" [SAT]" if fm["saturated"] else "")
+                    )
+                    pct_c = min(
+                        45, round((len(coarse_samples) / max_climb_evals) * 45)
+                    )
+                    update_calibration_status(
+                        progress_pct=pct_c,
+                        step_current=len(coarse_samples),
+                        step_total=max_climb_evals,
+                        message=f"Focus seek {len(coarse_samples)} (Z {z_pos:.2f} mm, TENG {score:.0f})",
+                    )
+                    if progress_callback is not None:
+                        await progress_callback(
+                            pct_c, f"Focus seek {len(coarse_samples)}"
+                        )
+                    await _yield_web()
+                    return c_entry
+
+                cur = await _eval_coarse(start_z)
+                best_entry = cur
+                best_score = _climb_score(cur)
+                direction = 0.0
+
+                # Probe up first, then down if up did not improve.
+                for trial_dir in (1.0, -1.0):
+                    if len(coarse_samples) >= max_climb_evals:
+                        break
+                    trial_z = start_z + trial_dir * climb_step
+                    if trial_z < lo_lim - 1e-6 or trial_z > hi_lim + 1e-6:
+                        continue
+                    trial_z = max(lo_lim, min(hi_lim, trial_z))
+                    cand = await _eval_coarse(trial_z)
+                    cand_score = _climb_score(cand)
+                    if cand_score > best_score * 1.02:
+                        best_entry = cand
+                        best_score = cand_score
+                        direction = trial_dir
+                        break
+
+                # Keep walking in the improving direction until TENG drops.
+                coarse_status = "bracketed"
+                if direction != 0.0:
+                    while True:
+                        if len(coarse_samples) >= max_climb_evals:
+                            coarse_status = "max_steps"
+                            break
+                        next_z = float(best_entry["z_mm"]) + direction * climb_step
+                        if next_z < lo_lim - 1e-6 or next_z > hi_lim + 1e-6:
+                            coarse_status = "limit_hit"
+                            break
+                        next_z = max(lo_lim, min(hi_lim, next_z))
+                        cand = await _eval_coarse(next_z)
+                        cand_score = _climb_score(cand)
+                        if cand_score > best_score * 1.02:
+                            best_entry = cand
+                            best_score = cand_score
+                        else:
+                            # Score dropped: peak is bracketed.
+                            coarse_status = "bracketed"
+                            break
+
+                # Fail fast if no usable laser signal was seen anywhere in Stage 1.
+                if int(best_entry.get("peak", 0)) < 15:
+                    coarse_status = "no_signal"
+                    logger.warning(
+                        f"Coarse seek aborted: no laser signal detected (max peak={best_entry.get('peak', 0)})"
+                    )
+                    await _move_z(start_z)
+                    total_ms = max(0, _ticks_diff(_ticks_ms(), t_total_start))
+                    result = {
+                        "status": "error",
+                        "facet": facet,
+                        "start_z_mm": round(start_z, 4),
+                        "best_z_offset_mm": None,
+                        "best_z_mm": None,
+                        "astigmatism_mm": None,
+                        "fit_x": None,
+                        "fit_y": None,
+                        "coarse_status": coarse_status,
+                        "coarse_range_mm": coarse_range_mm,
+                        "coarse_center_z_mm": round(start_z, 4),
+                        "coarse_samples": coarse_samples,
+                        "samples": [],
+                        "timing": {
+                            "total_ms": total_ms,
+                            "captures": captures,
+                            "avg_capture_ms": round(avg_capture_ms, 1),
+                        },
+                    }
+                    msg = _format_focus_sweep_message(result)
+                    result["message"] = msg
+                    if owned_status:
+                        finish_calibration_status("error", msg)
+                    return result
+
+                sweep_center_z = float(best_entry["z_mm"])
+                logger.info(
+                    f"Coarse seek done ({len(coarse_samples)} frames, status={coarse_status}): "
+                    f"best Z={sweep_center_z:.3f} mm "
+                    f"(off {sweep_center_z - start_z:+.2f} mm, TENG={best_entry['teng']:.1f})"
+                )
+
+            # Build fine sweep offsets centered around sweep_center_z, shifting
+            # away from Z limits when clamped so sample count is preserved.
+            z_offsets, truncated_low, truncated_high, shifted = (
+                _build_focus_sweep_offsets(
+                    start_z=sweep_center_z,
+                    z_range_mm=z_range_mm,
+                    z_step_mm=z_step_mm,
+                    z_min=z_min,
+                    z_max=z_max,
+                )
+            )
+            if shifted:
+                logger.warning(
+                    f"Focus sweep shifted within Z limits [{z_min:.2f}, {z_max:.2f}] mm "
+                    f"(truncated_low={truncated_low}, truncated_high={truncated_high}) -> "
+                    f"{len(z_offsets)} steps: {z_offsets}"
+                )
+
             for idx, z_off in enumerate(z_offsets):
                 _check_cancelled()
-                target_z = start_z + z_off
-                if target_z < z_min or target_z > z_max:
+                target_z = sweep_center_z + z_off
+                if target_z < z_min - 1e-6 or target_z > z_max + 1e-6:
                     logger.warning(
                         f"Focus sweep skipping z_offset={z_off} mm (target_z={target_z:.3f} outside [{z_min}, {z_max}])"
                     )
                     continue
 
-                dz = target_z - float(laserhead.wpos[2])
-                if abs(dz) > 1e-6:
-                    await laserhead.gotopoint(
-                        [0, 0, dz], absolute=False, check_sensors=False
-                    )
+                await _move_z(target_z)
                 await asyncio.sleep(0.05)
 
                 t_info: "dict[str, float | int]" = {}
@@ -921,48 +1469,82 @@ async def run_focus_sweep(
                     min_diameter_um=CALIBRATION_MIN_DIAMETER_UM,
                 )
                 width_info = None
+                dot_cx = None
+                dot_cy = None
                 if dots.shape[0] >= 1:
+                    dot_cx = float(dots[0, 0])
+                    dot_cy = float(dots[0, 1])
                     width_info = _measure_spot_widths_um(
                         frame,
                         dark_frame,
-                        cx=float(dots[0, 0]),
-                        cy=float(dots[0, 1]),
+                        cx=dot_cx,
+                        cy=dot_cy,
                         pixel_size_um=SVGA_PIXEL_SIZE_UM,
                     )
+                fm_info = _compute_focus_measures(
+                    frame,
+                    dark_frame=dark_frame,
+                    cx=dot_cx,
+                    cy=dot_cy,
+                    half_win=32,
+                    stride=1,
+                )
                 del frame
                 gc.collect()
 
                 entry: "dict" = {
-                    "z_offset_mm": z_off,
+                    "z_offset_mm": round(target_z - start_z, 4),
                     "z_mm": round(target_z, 4),
+                    "lapm": fm_info["lapm"],
+                    "lapm_x": fm_info["lapm_x"],
+                    "lapm_y": fm_info["lapm_y"],
+                    "teng": fm_info["teng"],
+                    "teng_x": fm_info["teng_x"],
+                    "teng_y": fm_info["teng_y"],
                 }
                 if width_info is not None:
                     entry.update(width_info)
                 else:
                     entry["w_x_um"] = None
                     entry["w_y_um"] = None
-                    entry["peak"] = 0
-                    entry["saturated"] = False
+                    entry["peak"] = fm_info["peak"]
+                    entry["saturated"] = fm_info["saturated"]
+                    entry["clipped"] = False
                 samples.append(entry)
 
-                pct = round(((idx + 1) / max(1, len(z_offsets))) * 100)
-                if owned_status:
-                    update_calibration_status(
-                        progress_pct=pct,
-                        step_current=idx + 1,
-                        step_total=len(z_offsets),
-                        message=f"Focus sweep step {idx + 1}/{len(z_offsets)} (Z {z_off:+.2f} mm)",
-                    )
+                flags = []
+                if entry.get("saturated"):
+                    flags.append("SAT")
+                if entry.get("clipped"):
+                    flags.append("CLIP")
+                flag_s = f" [{','.join(flags)}]" if flags else ""
+                ang_s = (
+                    f" ang={entry['angle_deg']:+.1f}deg"
+                    if entry.get("angle_deg") is not None
+                    else ""
+                )
+                logger.info(
+                    f"Focus sweep {idx + 1}/{len(z_offsets)} Z={target_z:.3f} mm "
+                    f"(off {entry['z_offset_mm']:+.2f}): wx={entry['w_x_um']} wy={entry['w_y_um']} um{ang_s} "
+                    f"TENG={entry['teng']:.1f} LAPM={entry['lapm']:.3f} peak={entry['peak']}{flag_s}"
+                )
+
+                base_pct = 45 if coarse_range_mm > 0.0 else 0
+                pct = base_pct + round(
+                    ((idx + 1) / max(1, len(z_offsets))) * (100 - base_pct)
+                )
+                update_calibration_status(
+                    progress_pct=pct,
+                    step_current=idx + 1,
+                    step_total=len(z_offsets),
+                    message=f"Focus sweep {idx + 1}/{len(z_offsets)} (Z {entry['z_offset_mm']:+.2f} mm)",
+                )
                 if progress_callback is not None:
-                    progress_callback(pct, f"Focus sweep {idx + 1}/{len(z_offsets)}")
+                    await progress_callback(pct, f"Focus sweep {idx + 1}/{len(z_offsets)}")
                 await _yield_web()
 
         # Restore original Z height.
-        dz_back = start_z - float(laserhead.wpos[2])
-        if abs(dz_back) > 1e-6:
-            await laserhead.gotopoint(
-                [0, 0, dz_back], absolute=False, check_sensors=False
-            )
+        await _move_z(start_z)
 
         valid_x = [
             (s["z_offset_mm"], s["w_x_um"])
@@ -976,11 +1558,20 @@ async def run_focus_sweep(
         ]
 
         fit_x = _fit_beam_waist_parabola(
-            [p[0] for p in valid_x], [p[1] for p in valid_x]
+            [p[0] for p in valid_x],
+            [p[1] for p in valid_x],
+            wavelength_nm=wavelength_nm,
         )
         fit_y = _fit_beam_waist_parabola(
-            [p[0] for p in valid_y], [p[1] for p in valid_y]
+            [p[0] for p in valid_y],
+            [p[1] for p in valid_y],
+            wavelength_nm=wavelength_nm,
         )
+
+        # Attach fitted w(z) values and log comparison table.
+        for s in samples:
+            s["w_x_fit_um"] = _eval_parabola_w_um(fit_x, s["z_offset_mm"])
+            s["w_y_fit_um"] = _eval_parabola_w_um(fit_y, s["z_offset_mm"])
 
         best_z_offset_mm = None
         if fit_x and fit_y:
@@ -990,7 +1581,6 @@ async def run_focus_sweep(
         elif fit_y:
             best_z_offset_mm = fit_y["best_z_mm"]
         elif valid_x or valid_y:
-            # Fallback: minimum measured width sample.
             pool = valid_x if valid_x else valid_y
             best_z_offset_mm = round(min(pool, key=lambda p: p[1])[0], 4)
 
@@ -1000,23 +1590,39 @@ async def run_focus_sweep(
             else None
         )
         saturated_count = sum(1 for s in samples if s.get("saturated"))
+        clipped_count = sum(1 for s in samples if s.get("clipped"))
         total_ms = max(0, _ticks_diff(_ticks_ms(), t_total_start))
 
-        msg = (
-            f"Best Z offset: {best_z_offset_mm:+.3f} mm"
-            + (
-                f" (astig {astigmatism_mm:+.3f} mm)"
-                if astigmatism_mm is not None
-                else ""
-            )
-            + (f" · {saturated_count} sat" if saturated_count else "")
-            if best_z_offset_mm is not None
-            else f"No valid spot curve ({len(samples)} steps in {total_ms / 1000.0:.1f}s)"
+        logger.info(
+            "Focus sweep summary (Z_off | wx meas/fit | wy meas/fit | TENG | LAPM | peak | flags):"
         )
-        if owned_status:
-            finish_calibration_status("done", msg)
+        for s in samples:
+            fl = []
+            if s.get("saturated"):
+                fl.append("sat")
+            if s.get("clipped"):
+                fl.append("clip")
+            logger.info(
+                f"  {s['z_offset_mm']:+6.2f} mm | "
+                f"{s.get('w_x_um')} / {s.get('w_x_fit_um')} um | "
+                f"{s.get('w_y_um')} / {s.get('w_y_fit_um')} um | "
+                f"{s.get('teng', 0):.0f} | {s.get('lapm', 0):.3f} | "
+                f"peak={s.get('peak')} | {','.join(fl) or '-'}"
+            )
+        if fit_x:
+            logger.info(
+                f"  Fit X: z0={fit_x['best_z_mm']:+.3f} mm, w0={fit_x['min_w_um']:.1f} um, "
+                f"zR={fit_x['rayleigh_mm']:.3f} mm, div={fit_x['divergence_mrad']:.1f} mrad, "
+                f"M2~{fit_x['m2']}, R2={fit_x['r2']:.4f}, RMSE={fit_x['rmse_um']:.2f} um"
+            )
+        if fit_y:
+            logger.info(
+                f"  Fit Y: z0={fit_y['best_z_mm']:+.3f} mm, w0={fit_y['min_w_um']:.1f} um, "
+                f"zR={fit_y['rayleigh_mm']:.3f} mm, div={fit_y['divergence_mrad']:.1f} mrad, "
+                f"M2~{fit_y['m2']}, R2={fit_y['r2']:.4f}, RMSE={fit_y['rmse_um']:.2f} um"
+            )
 
-        return {
+        result = {
             "status": "success",
             "facet": facet,
             "start_z_mm": round(start_z, 4),
@@ -1030,6 +1636,15 @@ async def run_focus_sweep(
             "fit_x": fit_x,
             "fit_y": fit_y,
             "saturated_count": saturated_count,
+            "clipped_count": clipped_count,
+            "truncated_low": truncated_low,
+            "truncated_high": truncated_high,
+            "shifted": shifted,
+            "wavelength_nm": wavelength_nm,
+            "coarse_status": coarse_status,
+            "coarse_range_mm": coarse_range_mm,
+            "coarse_center_z_mm": round(sweep_center_z, 4),
+            "coarse_samples": coarse_samples,
             "samples": samples,
             "timing": {
                 "total_ms": total_ms,
@@ -1037,13 +1652,14 @@ async def run_focus_sweep(
                 "avg_capture_ms": round(avg_capture_ms, 1),
             },
         }
+        msg = _format_focus_sweep_message(result)
+        result["message"] = msg
+        if owned_status:
+            finish_calibration_status("done", msg)
+        return result
     except CalibrationCancelled as exc:
         try:
-            dz_back = start_z - float(laserhead.wpos[2])
-            if abs(dz_back) > 1e-6:
-                await laserhead.gotopoint(
-                    [0, 0, dz_back], absolute=False, check_sensors=False
-                )
+            await _move_z(start_z)
         except Exception:  # noqa: BLE001, S110
             pass
         if owned_status:
@@ -1051,16 +1667,15 @@ async def run_focus_sweep(
         raise
     except Exception as exc:
         try:
-            dz_back = start_z - float(laserhead.wpos[2])
-            if abs(dz_back) > 1e-6:
-                await laserhead.gotopoint(
-                    [0, 0, dz_back], absolute=False, check_sensors=False
-                )
+            await _move_z(start_z)
         except Exception:  # noqa: BLE001, S110
             pass
         if owned_status:
             finish_calibration_status("error", str(exc))
         raise
+    finally:
+        await _stop_scanhead(laserhead)
+        laserhead.enable_steppers = prev_steppers
 
 
 async def run_scan_visibility(
@@ -1084,6 +1699,7 @@ async def run_scan_visibility(
     avg_capture_ms = 0.0
 
     try:
+        laserhead.enable_steppers = True
         await _disable_preview_if_active(laserhead)
         await _start_scanhead_sync(laserhead)
 
@@ -1435,6 +2051,7 @@ async def run_facet_calibration(
     orth_sign = int(camera_frame["orth_sign"])
 
     try:
+        laserhead.enable_steppers = True
         await _disable_preview_if_active(laserhead)
         await _start_scanhead_sync(laserhead)
 
@@ -1675,6 +2292,7 @@ async def run_pattern_error(
     orth_sign = int(camera_frame["orth_sign"])
 
     try:
+        laserhead.enable_steppers = True
         await _disable_preview_if_active(laserhead)
         await _start_scanhead_sync(laserhead)
 

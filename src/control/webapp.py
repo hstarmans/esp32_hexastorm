@@ -1448,6 +1448,15 @@ async def _run_calibration_managed(task_name: str, coro_factory):
         elif task_name == "pattern_error":
             verdict = "PASS" if result.get("passed") else "FAIL"
             msg = f"2D Verified ({verdict}: {result.get('max_error_after_um')} um, {captures} frames in {elapsed_s:.1f}s)"
+        elif task_name == "focus_sweep":
+            msg = result.get("message") or (
+                f"Focus sweep complete ({captures} frames in {elapsed_s:.1f}s)"
+            )
+            if result.get("status") == "error":
+                finish_calibration_status("error", msg, msg)
+                devicestate.update()
+                await laserhead.notify_listeners()
+                return result
         else:
             msg = f"Calibration complete ({captures} frames in {elapsed_s:.1f}s)"
         finish_calibration_status("done", msg)
@@ -1617,6 +1626,7 @@ async def api_focus_sweep(request, session):
     z_range_mm = float(data.get("z_range_mm", 0.8))
     z_step_mm = float(data.get("z_step_mm", 0.2))
     dot_width_mm = float(data.get("dot_width_mm", 0.04))
+    coarse_range_mm = float(data.get("coarse_range_mm", 0.0))
     background = bool(data.get("background", False))
 
     def _run(cb):
@@ -1627,6 +1637,7 @@ async def api_focus_sweep(request, session):
             z_range_mm=z_range_mm,
             z_step_mm=z_step_mm,
             dot_width_mm=dot_width_mm,
+            coarse_range_mm=coarse_range_mm,
             progress_callback=cb,
         )
 

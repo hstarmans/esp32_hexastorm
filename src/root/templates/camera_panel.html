@@ -353,7 +353,7 @@
                             this.scanError = null;
                             this.scanResult = null;
                             try {
-                                const res = await api.runFocusSweep(0, 0.8, 0.2, true);
+                                const res = await api.runFocusSweep(0, 0.8, 0.2, true, 2.0);
                                 if (res.status === 'started') {
                                     this.pendingTask = 'focus_sweep';
                                     if ($store.machine.calibration && res.calibration_status) {

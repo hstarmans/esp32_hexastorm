@@ -54,9 +54,16 @@ class Laserhead(ESP32Host, BaseLaserhead):
         # Apply the shift to find the new position
         current_index = int((facet_id + shift) % num_facets)
 
-        logger.info(
-            f"Facet remap: facet_id {facet_id} mapped to index {current_index} (shift: {shift}, correlation: {corr:.4f})."
+        key = (int(facet_id), int(shift), current_index)
+        msg = (
+            f"Facet remap: facet_id {facet_id} mapped to index {current_index} "
+            f"(shift: {shift}, correlation: {corr:.4f})."
         )
+        if getattr(self, "_last_facet_remap", None) != key:
+            self._last_facet_remap = key
+            logger.info(msg)
+        else:
+            logger.debug(msg)
 
         return current_index
 
