@@ -1286,6 +1286,26 @@ async def api_apply_update(request, session):
     }
 
 
+@app.post("/api/system/update/upload")
+@with_session
+async def api_upload_update(request, session):
+    """Stream a locally built ``micropython.bin`` directly to the OTA partition."""
+    logger.warning("Local OTA firmware upload triggered via web interface!")
+    expected_size = int(request.headers.get("Content-Length", "0") or "0")
+    ok = await bootlib.flash_firmware_stream(
+        request.stream, expected_size=expected_size
+    )
+    if not ok:
+        return {
+            "status": "error",
+            "message": "Invalid or incomplete firmware binary.",
+        }, 400
+    return {
+        "status": "success",
+        "message": "Firmware flashed. Rebooting into new firmware...",
+    }
+
+
 @app.post("/api/settings/reset")
 @with_session
 async def api_factory_reset(request, session):

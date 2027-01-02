@@ -314,6 +314,89 @@ async def update_firmware(force=False):
         return True
 
 
+async def _finalize_ota_and_reboot():
+    """Purge stale frozen web assets and reboot into the newly flashed OTA slot."""
+    logger.info("OTA Flash successful! Validating and finalizing partition...")
+    logger.info("Purging old frozen assets...")
+    for fld in ["templates", "static"]:
+        try:
+            for f in os.listdir(fld):
+                os.remove(f"{fld}/{f}")
+            os.rmdir(fld)
+        except OSError:
+            pass
+    logger.warning("Update applied! Rebooting into new firmware in 2 seconds...")
+    await asyncio.sleep(2)
+    machine.reset()
+
+
+@wrapper_esp32(res=False)
+async def flash_firmware_stream(stream, expected_size=0):
+    """Stream a raw ESP32 ``micropython.bin`` directly into the inactive OTA slot."""
+    min_size = 100_000
+    remaining = expected_size if expected_size > 0 else None
+
+    async def _next_chunk():
+        nonlocal remaining
+        if remaining is not None:
+            if remaining <= 0:
+                return b""
+            data = await stream.read(min(remaining, 4096))
+            if data:
+                remaining -= len(data)
+            return data
+        return await stream.read(4096)
+
+    if constants.ESP32:
+        try:
+            first_chunk = await _next_chunk()
+            if not first_chunk or first_chunk[0] != 0xE9:
+                logger.error("Invalid firmware binary: missing ESP32 0xE9 magic byte.")
+                return False
+
+            from ota.update import OTA
+
+            with OTA() as ota:
+                written = 0
+                chunk = first_chunk
+                while chunk:
+                    ota.write(chunk)
+                    written += len(chunk)
+                    await asyncio.sleep(0)
+                    chunk = await _next_chunk()
+
+            if expected_size > 0 and written != expected_size:
+                logger.error(
+                    f"Incomplete firmware upload! Got {written}/{expected_size} bytes."
+                )
+                return False
+            if written < min_size:
+                logger.error(f"Firmware binary too small ({written} bytes).")
+                return False
+
+            await _finalize_ota_and_reboot()
+            return True
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"Local OTA upload crashed: {e}")
+            return False
+
+    # Mock behavior on PC
+    first_chunk = await _next_chunk()
+    if not first_chunk or first_chunk[0] != 0xE9:
+        logger.error("Mock local OTA rejected: missing ESP32 0xE9 magic byte.")
+        return False
+    written = len(first_chunk)
+    while True:
+        chunk = await _next_chunk()
+        if not chunk:
+            break
+        written += len(chunk)
+    if expected_size > 0 and written != expected_size:
+        return False
+    logger.info(f"Mock local OTA: validated {written} bytes.")
+    return True
+
+
 def _disable_wifi_powersave(wlan) -> None:
     """Disable ESP32 Wi-Fi modem power-save so HTTP/SSE stays responsive."""
     pm_none = getattr(wlan, "PM_NONE", getattr(network.WLAN, "PM_NONE", None))

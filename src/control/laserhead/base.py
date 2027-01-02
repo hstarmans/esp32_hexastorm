@@ -1327,6 +1327,8 @@ class BaseLaserhead:
                             await self.gotopoint(
                                 [0, 0, dz], absolute=False, check_sensors=False
                             )
+                            await self.wait_fifo_empty(timeout=15.0)
+                            await asyncio.sleep(0.05)
                             z_modified = True
                             # last_scanline resets FPGA linecnt to 0; re-align facet 0.
                             if offset_0 != 0 and not self.state["job"]["singlefacet"]:
