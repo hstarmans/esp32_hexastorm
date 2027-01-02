@@ -11,7 +11,7 @@
  * @property {number} currentline - Current line number
  * @property {number} totallines - Total lines in file
  * @property {number} printingtime - Elapsed time in seconds
- * @property {number} exposureperline - Exposure count
+ * @property {number} line_spacing_um - Line spacing in micrometers
  * @property {number} laserpower - Laser power level
  * @property {boolean} singlefacet - Whether single facet mode is on
  * @property {number[]} workspace_origin - The [x, y, z] starting offset vector
@@ -400,7 +400,7 @@ document.addEventListener("alpine:init", () => {
             currentline: 0,
             totallines: 0,
             printingtime: 0,
-            exposureperline: 0,
+            line_spacing_um: 10.0,
             laserpower: 0,
             singlefacet: false,
             workspace_origin: [0, 0, 0],
@@ -1131,8 +1131,8 @@ document.addEventListener("alpine:init", () => {
 
                 this.jobMode = 'laser';
                 const meta = payload.meta || {};
-                const exp = Number(meta.exposures ?? 1);
-                this.fileExposures = exp;
+                const sp = Number(meta.line_spacing_um ?? 10.0);
+                this.fileExposures = sp;
                 const hasAnyCor = Boolean(meta.facet_correction || meta.lane_correction);
                 if (hasAnyCor) {
                     this.fileCorrectionStatus = 'corrected';
@@ -1142,9 +1142,9 @@ document.addEventListener("alpine:init", () => {
                     this.fileCorrectionStatus = 'unknown';
                 }
 
-                this.canEditAdvancedSettings = !hasAnyCor && exp === 1;
+                this.canEditAdvancedSettings = !hasAnyCor;
                 if (!this.canEditAdvancedSettings) {
-                    this.exposure = 1;
+                    this.exposure = sp;
                     this.singleFacet = false;
                 }
             } catch (_) {
@@ -1205,7 +1205,7 @@ document.addEventListener("alpine:init", () => {
                     action: 'start',
                     file: this.selectedFile,
                     laserpower: Number(this.laserPower),
-                    exposureperline: Number(this.exposure),
+                    line_spacing_um: Number(this.exposure),
                     singlefacet: this.singleFacet,
                     home_before_print: this.homeBeforePrint,
                     use_custom_start: this.useCustomStart,

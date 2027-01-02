@@ -118,7 +118,7 @@ class Camera:
     def _ensure_optical_model(cls) -> tuple[dict, PrismCurveLite]:
         if cls._mock_params is None:
             cls._mock_params = PlatformConfig(test=False).get_optical_params(
-                correction=False, exposures=1
+                correction=False, line_spacing_um=10.0
             )
         if cls._mock_curve is None:
             cls._mock_curve = PrismCurveLite(

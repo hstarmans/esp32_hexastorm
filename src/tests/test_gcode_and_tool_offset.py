@@ -286,7 +286,7 @@ def test_laser_print_loop_always_uses_laser_zero_and_webapp(tmp_path, monkeypatc
                     "action": "start",
                     "file": "pcb_e1_nocor.pat",
                     "laserpower": 120,
-                    "exposureperline": 1,
+                    "line_spacing_um": 10.0,
                     "singlefacet": False,
                     "lanewidth_correction": 0.0,
                     "workspace_origin": [0, 0, 0],

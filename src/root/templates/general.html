@@ -56,7 +56,7 @@
 <div class="modal fade" id="printjobmodal" tabindex="-1" aria-hidden="true">
     <div class="modal-dialog modal-dialog-centered" x-data="printLauncher" x-init="
             laserPower = {{ state['job']['laserpower'] }};
-            exposure = {{ state['job']['exposureperline'] }};
+            exposure = {{ state['job']['line_spacing_um'] }};
             singleFacet = {{ 'true' if state['job']['singlefacet'] else 'false' }};
             posX = {{ state['job']['workspace_origin'][0] }};
             posY = {{ state['job']['workspace_origin'][1] }};
@@ -138,7 +138,7 @@
 
                             <div x-show="fileCorrectionStatus === 'uncorrected'" class="text-warning mt-1" style="font-size: 0.76rem;">
                                 <i class="bi bi-exclamation-triangle-fill me-1"></i>
-                                Uncorrected file (no facet or lane offsets baked in). Multiple exposures &amp; single-facet mode enabled.
+                                Uncorrected file (no facet or lane offsets baked in). Single-facet mode enabled.
                             </div>
                         </div>
 
@@ -153,9 +153,9 @@
                                 </div>
                             </div>
                             <div class="col-6" x-show="canEditAdvancedSettings" x-cloak>
-                                <label for="exposureperline" class="form-label text-muted small">Exposure/Line</label>
-                                <input id="exposureperline" class="form-control bg-black text-light border-secondary"
-                                    type="number" x-model="exposure" min="1" max="8" />
+                                <label for="line_spacing_um" class="form-label text-muted small">Line Spacing (µm)</label>
+                                <input id="line_spacing_um" class="form-control bg-black text-light border-secondary"
+                                    type="number" step="0.1" x-model="exposure" min="0.5" max="100" />
                             </div>
                         </div>
 

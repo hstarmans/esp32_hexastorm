@@ -253,7 +253,9 @@ _set_mock_camera(
 def _get_optical_context(laserhead) -> "tuple[dict, PrismCurveLite, int]":
     """Extract optical params, PrismCurveLite, and software scan length from laserhead."""
     if hasattr(laserhead.cfg, "get_optical_params"):
-        params = laserhead.cfg.get_optical_params(correction=False, exposures=1)
+        params = laserhead.cfg.get_optical_params(
+            correction=False, line_spacing_um=10.0
+        )
         scan_len = int(params["bitsinscanline"])
     else:
         laz = laserhead.cfg.laser_timing
@@ -836,6 +838,24 @@ def _fit_beam_waist_parabola(
         "c1": round(c1, 6),
         "c0": round(c0, 4),
     }
+
+
+def deconvolve_dot_smear_um(
+    measured_w_um: float, dot_width_mm: float
+) -> "tuple[float | None, float]":
+    """Remove uniform scan-direction box smear from a measured 1/e^2 diameter.
+
+    A top-hat pulse of length ``L`` has variance ``L^2 / 12``, equivalent to a
+    ``4 * sigma`` (1/e^2) diameter contribution of ``(2 / sqrt(3)) * L``.
+    Returns ``(deconvolved_um_or_none, w_box_um)``.
+    """
+    l_um = max(0.0, float(dot_width_mm) * 1000.0)
+    w_box_um = (2.0 / math.sqrt(3.0)) * l_um
+    meas_f = float(measured_w_um)
+    diff_sq = meas_f * meas_f - w_box_um * w_box_um
+    if diff_sq <= 0.0:
+        return None, round(w_box_um, 2)
+    return round(math.sqrt(diff_sq), 2), round(w_box_um, 2)
 
 
 def _eval_parabola_w_um(fit: "dict | None", z_offset_mm: float) -> "float | None":
@@ -1622,6 +1642,67 @@ async def run_focus_sweep(
                 f"M2~{fit_y['m2']}, R2={fit_y['r2']:.4f}, RMSE={fit_y['rmse_um']:.2f} um"
             )
 
+        # Deconvolve dot_width_mm scan smear along whichever camera axis aligns
+        # with the prism scan direction according to camera_frame.rotation_deg.
+        cam_frame = CONFIG.get("calibration", {}).get("camera_frame", {})
+        rot_deg = float(cam_frame.get("rotation_deg", 0.0)) % 180.0
+        scan_axis_cam = "x" if (rot_deg < 45.0 or rot_deg >= 135.0) else "y"
+        raw_w_x_um = float(fit_x["min_w_um"]) if fit_x else None
+        raw_w_y_um = float(fit_y["min_w_um"]) if fit_y else None
+        w_box_um = round((2.0 / math.sqrt(3.0)) * float(dot_width_mm) * 1000.0, 2)
+        beam_w_x_um = raw_w_x_um
+        beam_w_y_um = raw_w_y_um
+        if scan_axis_cam == "x" and raw_w_x_um is not None:
+            beam_w_x_um, w_box_um = deconvolve_dot_smear_um(raw_w_x_um, dot_width_mm)
+        elif scan_axis_cam == "y" and raw_w_y_um is not None:
+            beam_w_y_um, w_box_um = deconvolve_dot_smear_um(raw_w_y_um, dot_width_mm)
+
+        deconvolved_spot = {
+            "scan_axis_cam": scan_axis_cam,
+            "dot_width_mm": round(float(dot_width_mm), 4),
+            "w_box_um": w_box_um,
+            "raw_w_x_um": raw_w_x_um,
+            "raw_w_y_um": raw_w_y_um,
+            "beam_w_x_um": beam_w_x_um,
+            "beam_w_y_um": beam_w_y_um,
+        }
+
+        if fit_x or fit_y:
+            beam_cfg = CONFIG.setdefault("calibration", {}).setdefault("beam", {})
+            # Map camera axes -> machine scan (x) / step (y) axes.
+            if scan_axis_cam == "x":
+                spot_scan_um = beam_w_x_um if beam_w_x_um is not None else raw_w_x_um
+                spot_step_um = beam_w_y_um if beam_w_y_um is not None else raw_w_y_um
+                raw_scan_um, raw_step_um = raw_w_x_um, raw_w_y_um
+            else:
+                spot_scan_um = beam_w_y_um if beam_w_y_um is not None else raw_w_y_um
+                spot_step_um = beam_w_x_um if beam_w_x_um is not None else raw_w_x_um
+                raw_scan_um, raw_step_um = raw_w_y_um, raw_w_x_um
+            if spot_scan_um is not None:
+                beam_cfg["spot_x_mm"] = round(spot_scan_um / 1000.0, 4)
+            if spot_step_um is not None:
+                beam_cfg["spot_y_mm"] = round(spot_step_um / 1000.0, 4)
+            beam_cfg["raw_spot_x_mm"] = (
+                round(raw_scan_um / 1000.0, 4) if raw_scan_um is not None else None
+            )
+            beam_cfg["raw_spot_y_mm"] = (
+                round(raw_step_um / 1000.0, 4) if raw_step_um is not None else None
+            )
+            beam_cfg["dot_width_mm"] = round(float(dot_width_mm), 4)
+            beam_cfg["astigmatism_mm"] = (
+                astigmatism_mm if astigmatism_mm is not None else 0.0
+            )
+            angles = [
+                float(s["angle_deg"])
+                for s in samples
+                if s.get("angle_deg") is not None and not s.get("saturated")
+            ]
+            beam_cfg["angle_deg"] = (
+                round(sum(angles) / len(angles), 2) if angles else 0.0
+            )
+            beam_cfg["calibrated"] = True
+            update_config()
+
         result = {
             "status": "success",
             "facet": facet,
@@ -1635,6 +1716,7 @@ async def run_focus_sweep(
             "astigmatism_mm": astigmatism_mm,
             "fit_x": fit_x,
             "fit_y": fit_y,
+            "deconvolved_spot": deconvolved_spot,
             "saturated_count": saturated_count,
             "clipped_count": clipped_count,
             "truncated_low": truncated_low,
@@ -2426,7 +2508,7 @@ async def run_pattern_error(
                         num_dots_x=num_dots,
                         num_dots_y=1,
                         dot_diameter_mm=dot_diameter_mm,
-                        exposures=exposures_2d,
+                        line_spacing_um=10.0 / float(exposures_2d),
                         steps_mm=steps_mm,
                         facet_offsets_mm=offsets_mm,
                     )
@@ -2437,7 +2519,7 @@ async def run_pattern_error(
                     num_dots_x=num_dots,
                     num_dots_y=1,
                     dot_diameter_mm=dot_diameter_mm,
-                    exposures=exposures_2d,
+                    line_spacing_um=10.0 / float(exposures_2d),
                     steps_mm=steps_mm,
                     facet_offsets_mm=offsets_mm,
                 )
@@ -2457,7 +2539,7 @@ async def run_pattern_error(
                 # Reuse one single stacker buffer across facets (75% less peak heap)
                 stacker = VirtualStackerUlab(
                     expected_total_steps=total_rows,
-                    exposures=exposures_2d,
+                    line_spacing_um=10.0 / float(exposures_2d),
                     px_size_um=SVGA_PIXEL_SIZE_UM,
                     steps_mm=steps_mm,
                     rotation_angle_deg=global_angle,

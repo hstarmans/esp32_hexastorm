@@ -188,7 +188,7 @@ class UlabFakeScanhead:
         facet_shift: int = 2,
     ):
         self.params = PlatformConfig(test=False).get_optical_params(
-            correction=False, exposures=1
+            correction=False, line_spacing_um=10.0
         )
         self.curve = PrismCurveLite(self.params, invert_hw_scan_dir=True)
         default_offsets = {
@@ -596,7 +596,7 @@ async def run_all_tests() -> None:
 
     # 4b. Verify _vector_core C user module produces valid SPI packets in MicroPython
     assert HAS_VECTOR_CORE is True
-    vec_params = cfg.get_optical_params(correction=False, exposures=1)
+    vec_params = cfg.get_optical_params(correction=False, line_spacing_um=10.0)
     raw_spi, active_lines = slice_polygons_to_spi(
         polygons=[[(2.0, 0.1), (2.2, 0.1), (2.2, 0.2), (2.0, 0.2)]],
         params=vec_params,

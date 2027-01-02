@@ -302,7 +302,7 @@ def test_peripheral_controls_and_printing_guards(monkeypatch):
                     "action": "start",
                     "file": "job_e1_nocor.pat",
                     "laserpower": 100,
-                    "exposureperline": 1,
+                    "line_spacing_um": 10.0,
                     "singlefacet": False,
                     "lanewidth_correction": 0.0,
                     "workspace_origin": [0, 0, 0],
@@ -489,7 +489,7 @@ def test_print_control_and_settings_and_ota_check(monkeypatch):
                     "action": "start",
                     "file": "subdir/board_e1_nocor.pat",
                     "laserpower": 110,
-                    "exposureperline": 2,
+                    "line_spacing_um": 5.0,
                     "singlefacet": False,
                     "workspace_origin": [1.0, 2.0, 0.0],
                     "home_before_print": False,
@@ -698,7 +698,7 @@ def test_print_loop_chunks_dense_scanlines_under_fifo_margin(tmp_path, monkeypat
         pat_file, lanes=1, facets_lane=50, words_per_line=14
     )
     monkeypatch.setitem(constants.CONFIG["webserver"], "job_folder", str(tmp_path))
-    monkeypatch.setitem(constants.CONFIG["defaultprint"], "exposureperline", 1)
+    monkeypatch.setitem(constants.CONFIG["defaultprint"], "line_spacing_um", 10.0)
     monkeypatch.setitem(constants.CONFIG["defaultprint"], "singlefacet", False)
     monkeypatch.setattr(laserhead.cfg.hdl_cfg, "fifo_margin_words", 600)
     monkeypatch.setattr(laserhead.cfg.hdl_cfg, "lines_chunk", 50)
@@ -786,7 +786,7 @@ def test_print_loop_timeout_sets_clear_error_and_cleans_up(tmp_path, monkeypatch
                     "action": "start",
                     "file": "timeout_e4_cor.pat",
                     "laserpower": 130,
-                    "exposureperline": 1,
+                    "line_spacing_um": 10.0,
                     "singlefacet": False,
                     "lanewidth_correction": 0.0,
                     "workspace_origin": [0, 0, 0],
@@ -832,7 +832,7 @@ def test_hxp2_file_meta_preview_and_stream(tmp_path, monkeypatch):
         "height_mm": 8.0,
         "lanes": 2,
         "lanewidth_mm": 5.5975,
-        "exposures": 4,
+        "line_spacing_um": 2.5,
         "facet_correction": True,
         "lane_correction": False,
         "facets": {"0": {"scan": 0.01, "orth": -0.02}},
@@ -881,7 +881,7 @@ def test_hxp2_file_meta_preview_and_stream(tmp_path, monkeypatch):
         m_json = _json(res_meta)
         assert m_json["format"] == "hxp2"
         assert m_json["has_preview"] is True
-        assert m_json["meta"]["exposures"] == 4
+        assert m_json["meta"]["line_spacing_um"] == 2.5
         assert m_json["meta"]["facet_correction"] is True
 
         res_prev = await client.get("/api/files/preview?file=clean_board.pat")
@@ -893,7 +893,7 @@ def test_hxp2_file_meta_preview_and_stream(tmp_path, monkeypatch):
         l_json = _json(res_leg)
         assert l_json["format"] == "legacy"
         assert l_json["has_preview"] is False
-        assert l_json["meta"]["exposures"] == 1
+        assert l_json["meta"]["line_spacing_um"] == 10.0
         assert l_json["meta"]["facet_correction"] is False
 
         res_leg_prev = await client.get("/api/files/preview?file=legacy_e1_nocor.pat")
@@ -902,15 +902,11 @@ def test_hxp2_file_meta_preview_and_stream(tmp_path, monkeypatch):
         res_bad = await client.get("/api/files/meta?file=..%2Fsecret")
         assert res_bad.status_code == 400
 
-        # Verify print_loop_prep rejects runtime repeat > 1 on HXP2 corrected file
-        constants.CONFIG["defaultprint"]["exposureperline"] = 4
-        assert await laserhead.print_loop_prep("clean_board.pat") is False
-
-        # And succeeds + streams past HXP2 header when exposureperline == 1
-        constants.CONFIG["defaultprint"]["exposureperline"] = 1
+        # Verify HXP2 streams cleanly with line_spacing_um from metadata
+        constants.CONFIG["defaultprint"]["line_spacing_um"] = 10.0
         constants.CONFIG["defaultprint"]["singlefacet"] = False
         await laserhead.print_loop("clean_board.pat")
-        assert laserhead.state["job"]["exposureperline"] == 4
+        assert laserhead.state["job"]["line_spacing_um"] == 2.5
         assert laserhead.state["error_message"] is None
 
     asyncio.run(run())

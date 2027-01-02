@@ -56,34 +56,6 @@ def read_pat_info(filepath):
         return meta, png_offset, png_len, png_offset + png_len
 
 
-def _parse_job_suffix(fname):
-    """Extract per-line exposure count and optical-correction flag from the job filename.
-
-    Expected filename stem pattern: ``<base>_e<N>_<cor|fcor|lcor|flcor|nocor>``
-    e.g. ``circuit_e1_nocor.pat``, ``circuit_e4_fcor.pat``, or ``circuit_e4_cor.pat``
-
-    Returns:
-        (file_exposures: int, optical_correction: bool), or (None, None) if the
-        suffix is absent or malformed.
-    """
-    # Strip path and extension, work with the bare stem
-    stem = fname.rsplit(".", 1)[0].rsplit("/", 1)[-1]
-    parts = stem.split("_")
-    if len(parts) < 3:  # need at least <base> _e<N> _<cor|fcor|lcor|flcor|nocor>
-        return None, None
-    cor_part = parts[-1]
-    exp_part = parts[-2]
-    if cor_part not in ("cor", "fcor", "lcor", "flcor", "nocor"):
-        return None, None
-    if not exp_part.startswith("e"):
-        return None, None
-    try:
-        file_exposures = int(float(exp_part[1:]))
-    except ValueError:
-        return None, None
-    return file_exposures, cor_part != "nocor"
-
-
 def _parse_gcode_words(raw_line: str) -> "list[tuple[str, float]]":
     """Parse one G-code line into (letter, value) words, ignoring comments."""
     cleaned_chars = []
@@ -285,7 +257,7 @@ class BaseLaserhead:
             "currentline": 0,
             "totallines": 0,
             "printingtime": 0,
-            "exposureperline": 1,
+            "line_spacing_um": 10.0,
             "singlefacet": False,
             "laserpower": 130,
             "filename": "no file name",
@@ -1132,45 +1104,37 @@ class BaseLaserhead:
         except (OSError, ValueError):
             meta = None
 
-        if meta is not None:
-            file_exposures = int(meta.get("exposures", 1))
+        if meta is not None and meta.get("line_spacing_um") is not None:
+            file_line_spacing_um = float(meta["line_spacing_um"])
             optical_correction = bool(
                 meta.get("facet_correction", False) or meta.get("lane_correction", False)
             )
         else:
-            file_exposures, optical_correction = _parse_job_suffix(fname)
-        exposures_gui = CONFIG["defaultprint"]["exposureperline"]
+            file_line_spacing_um = float(
+                CONFIG["defaultprint"].get("line_spacing_um", 10.0)
+            )
+            optical_correction = False
+        if file_line_spacing_um <= 0.0:
+            await self.set_error(
+                f"Invalid line_spacing_um ({file_line_spacing_um}) in '{fname}'."
+            )
+            return False
+
         single_facet = self.state["job"]["singlefacet"] = CONFIG["defaultprint"][
             "singlefacet"
         ]
-        if file_exposures is None:
-            self._file_exposures = 1
-            self._repeat_factor = exposures_gui
-            self.state["job"]["exposureperline"] = exposures_gui
-            optical_correction = False
-        else:
-            if file_exposures == 1 and optical_correction is False:
-                self._file_exposures = 1
-                self._repeat_factor = exposures_gui
-                self.state["job"]["exposureperline"] = exposures_gui
-            elif exposures_gui != 1:
-                await self.set_error(
-                    f"File has optical correction or fixed exposures and does not support {exposures_gui} exposures."
-                )
-                return False
-            elif single_facet and optical_correction:
-                await self.set_error(
-                    "Single facet engraving cannot be combined with optical correction."
-                )
-                return False
-            else:
-                self._file_exposures = file_exposures
-                self._repeat_factor = 1
-                self.state["job"]["exposureperline"] = file_exposures
+        if single_facet and optical_correction:
+            await self.set_error(
+                "Single facet engraving cannot be combined with optical correction."
+            )
+            return False
+
+        self._file_line_spacing_um = file_line_spacing_um
+        self.state["job"]["line_spacing_um"] = file_line_spacing_um
 
         basestring = (
             f"Printing '{fname}' with laserpower {self.state['job']['laserpower']}"
-            f" and {self.state['job']['exposureperline']} exposures, "
+            f" and line_spacing {self.state['job']['line_spacing_um']:g} um, "
         )
         if self.state["job"]["singlefacet"]:
             basestring += "using a single facet."
@@ -1187,12 +1151,10 @@ class BaseLaserhead:
             return
         await self.notify_listeners()
         await asyncio.sleep(0)
-        repeat_factor = getattr(self, "_repeat_factor", 1)
-        file_exposures = getattr(self, "_file_exposures", 1)
-        scanline_ticks = int(self.cfg.laser_timing["scanline_ticks"])
-        exposure_half_period = ulabext.calc_step_half_period(
-            1.0 / repeat_factor, scanline_ticks
+        file_line_spacing_um = float(
+            getattr(self, "_file_line_spacing_um", 10.0)
         )
+        scanline_ticks = int(self.cfg.laser_timing["scanline_ticks"])
 
         sweep_events = []
         with open(self.get_job_path(fname), "rb") as f:  # noqa: SIM117, ASYNC230, in micropython this should be done
@@ -1311,8 +1273,12 @@ class BaseLaserhead:
                     )
                 scan_axis = self.cfg.motor_cfg["orth2lsrline"]
                 axis_idx = ["x", "y", "z"].index(scan_axis)
-                steps_per_mm = self.cfg.motor_cfg["steps_mm"][scan_axis]
-                mm_per_file_line = (1.0 / file_exposures) / steps_per_mm
+                steps_per_mm = float(self.cfg.motor_cfg["steps_mm"][scan_axis])
+                mm_per_file_line = file_line_spacing_um / 1000.0
+                active_line_spacing_um = file_line_spacing_um
+                active_half_period = ulabext.calc_step_half_period(
+                    mm_per_file_line * steps_per_mm, scanline_ticks
+                )
                 bytes_per_word = Spi.command_bytes + Spi.word_bytes
                 fifo_margin_words = int(
                     getattr(self.cfg.hdl_cfg, "fifo_margin_words", 600)
@@ -1325,8 +1291,11 @@ class BaseLaserhead:
 
                 # Precompute per-lane sweep event triggers keyed by facet index.
                 sweep_by_lane = {}
+                has_spacing_sweep = False
                 if sweep_events:
                     for ev in sweep_events:
+                        if ev.get("line_spacing_um") is not None:
+                            has_spacing_sweep = True
                         ev_lane = int(ev.get("lane", 0))
                         ev_pos_mm = float(ev.get("pos_mm", 0.0))
                         ev_facet = max(0, int(round(ev_pos_mm / mm_per_file_line)))
@@ -1338,7 +1307,7 @@ class BaseLaserhead:
                     )
 
                 async def _apply_sweep_event(ev):
-                    nonlocal z_modified
+                    nonlocal z_modified, active_line_spacing_um, active_half_period
                     await self.wait_fifo_empty(timeout=60.0)
                     if "z_offset_mm" in ev and ev["z_offset_mm"] is not None:
                         target_z = start_z + float(ev["z_offset_mm"])
@@ -1356,6 +1325,20 @@ class BaseLaserhead:
                         logger.info(f"Sweep laserpower change: {new_power}")
                         self.laser_current = new_power
                         self.state["job"]["laserpower"] = new_power
+                    if "line_spacing_um" in ev and ev["line_spacing_um"] is not None:
+                        new_spacing_um = float(ev["line_spacing_um"])
+                        if new_spacing_um <= 0.0:
+                            raise ValueError(
+                                f"Sweep line_spacing_um must be positive, got {new_spacing_um}"
+                            )
+                        active_line_spacing_um = new_spacing_um
+                        active_half_period = ulabext.calc_step_half_period(
+                            (new_spacing_um / 1000.0) * steps_per_mm, scanline_ticks
+                        )
+                        self.state["job"]["line_spacing_um"] = new_spacing_um
+                        logger.info(
+                            f"Sweep line_spacing change: {new_spacing_um:g} um (half_period={active_half_period})"
+                        )
 
                 try:
                     for lane in range(lanes):
@@ -1389,7 +1372,7 @@ class BaseLaserhead:
                         lane_sweep = sweep_by_lane.get(lane, [])
                         sweep_idx = 0
 
-                        if repeat_factor == 1:
+                        if not has_spacing_sweep:
                             lines_chunk = self.cfg.hdl_cfg.lines_chunk
                             facet = 0
                             while facet < facets_lane:
@@ -1477,21 +1460,11 @@ class BaseLaserhead:
                                 direction = 0 if (lane % 2 == 1) else 1
                                 line_pkt = self._read_scanline_packet(
                                     d,
-                                    half_period=exposure_half_period,
+                                    half_period=active_half_period,
                                     direction=direction,
                                 )
                                 if line_pkt:
-                                    if len(line_pkt) * repeat_factor <= max_chunk_bytes:
-                                        await self.send_command(
-                                            line_pkt * repeat_factor,
-                                            timeout=True,
-                                        )
-                                    else:
-                                        for _ in range(repeat_factor):
-                                            await self.send_command(
-                                                line_pkt,
-                                                timeout=True,
-                                            )
+                                    await self.send_command(line_pkt, timeout=True)
                         if cancelled:
                             break
                         self._position[axis_idx] = lane_start_x + (

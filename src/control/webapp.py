@@ -34,7 +34,7 @@ from .calibration import (
 # Initialize laserhead (ESP32Host I2C0 on pins 17/18) before camera so CameraController shares I2C0 via SCCB_Use_Port(0).
 from .constants import CONFIG, CONFIG_FILE, NVS_FILE, update_config
 from .laserhead import laserhead
-from .laserhead.base import _parse_job_suffix, read_pat_info
+from .laserhead.base import read_pat_info
 from .camera import camera
 
 logger = logging.getLogger(__name__)
@@ -447,17 +447,18 @@ async def get_job_file_meta(request, session):
             "meta": meta,
         }
 
-    file_exp, opt_cor = _parse_job_suffix(filename)
     return {
         "filename": filename,
         "type": "pat",
         "format": "legacy",
         "has_preview": False,
         "meta": {
-            "exposures": file_exp if file_exp is not None else 1,
-            "facet_correction": opt_cor is True,
+            "line_spacing_um": float(
+                CONFIG["defaultprint"].get("line_spacing_um", 10.0)
+            ),
+            "facet_correction": False,
             "lane_correction": False,
-            "tagged": file_exp is not None,
+            "tagged": False,
         },
     }
 
@@ -777,7 +778,8 @@ async def print_control(request, session):
         cfg_print = CONFIG["defaultprint"]
         if not is_gcode:
             cfg_print["laserpower"] = int(data["laserpower"])
-            cfg_print["exposureperline"] = int(data["exposureperline"])
+            if "line_spacing_um" in data:
+                cfg_print["line_spacing_um"] = float(data["line_spacing_um"])
             cfg_print["singlefacet"] = bool(data["singlefacet"])
             if "lanewidth_correction" in data:
                 cfg_print["lanewidth_correction"] = float(data["lanewidth_correction"])

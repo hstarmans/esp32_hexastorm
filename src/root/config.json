@@ -2,7 +2,7 @@
     "serial": -1,
     "defaultprint": {
         "laserpower": 130,
-        "exposureperline": 4,
+        "line_spacing_um": 10.0,
         "lanewidth_correction": 0.0,
         "singlefacet": false,
         "home_before_print": false,
@@ -160,6 +160,16 @@
             "seam_offset_mm": 0.0,
             "bidir_v_offset_mm": 0.0,
             "tilt_deg": 90.0
+        },
+        "beam": {
+            "spot_x_mm": 0.03,
+            "spot_y_mm": 0.03,
+            "raw_spot_x_mm": null,
+            "raw_spot_y_mm": null,
+            "dot_width_mm": null,
+            "astigmatism_mm": 0.0,
+            "angle_deg": 0.0,
+            "calibrated": false
         },
         "last_report": null,
         "apply_correction": true

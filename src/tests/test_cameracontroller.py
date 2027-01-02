@@ -499,13 +499,7 @@ def test_event_driven_print_loop_and_zero_steps(tmp_path, monkeypatch):
     import zlib
 
     from control import constants
-    from control.laserhead.base import BaseLaserhead, _parse_job_suffix
-
-    assert _parse_job_suffix("job_e4_fcor.pat") == (4, True)
-    assert _parse_job_suffix("job_e4_lcor.pat") == (4, True)
-    assert _parse_job_suffix("job_e4_flcor.pat") == (4, True)
-    assert _parse_job_suffix("job_e4_cor.pat") == (4, True)
-    assert _parse_job_suffix("job_e1_nocor.pat") == (1, False)
+    from control.laserhead.base import BaseLaserhead
     from hexastorm import ulabext
     from hexastorm.config import Spi
 
@@ -559,7 +553,6 @@ def test_event_driven_print_loop_and_zero_steps(tmp_path, monkeypatch):
         return filename
 
     fname_e1 = write_pat("testjob_e1_nocor.pat", steps_line=1.0)
-    fname_e4 = write_pat("testjob_e4_cor.pat", steps_line=0.25)
 
     def parse_scanline_headers(buf: bytes) -> list[tuple[int, int, int]]:
         pkt_len = Spi.command_bytes + Spi.word_bytes
@@ -611,8 +604,8 @@ def test_event_driven_print_loop_and_zero_steps(tmp_path, monkeypatch):
     steps_mm_x = float(lh.cfg.motor_cfg["steps_mm"][lh.cfg.motor_cfg["orth2lsrline"]])
 
     async def run():
-        # 3. Verify e1_nocor with GUI exposureperline=1 (8 packets, 1 step/line)
-        monkeypatch.setitem(constants.CONFIG["defaultprint"], "exposureperline", 1)
+        # Verify plain scanline streaming uses file line_spacing_um directly (no repeat_factor).
+        monkeypatch.setitem(constants.CONFIG["defaultprint"], "line_spacing_um", 10.0)
         recorded_cmds.clear()
         lane_end_x.clear()
         await lh.print_loop(fname_e1)
@@ -626,44 +619,6 @@ def test_event_driven_print_loop_and_zero_steps(tmp_path, monkeypatch):
         assert [h[0] for h in exp1_headers] == [1, 1, 1, 1, 0, 0, 0, 0]
         assert all(h[2] == expected_hp_1 for h in exp1_headers)
         assert abs(lane_end_x[0] - (facets_lane * (1.0 / steps_mm_x))) < 1e-6
-
-        # 4. Verify e1_nocor with GUI exposureperline=4 repeats each line 4x with 24 MHz quarter-step half_period
-        exposures = 4
-        monkeypatch.setitem(
-            constants.CONFIG["defaultprint"], "exposureperline", exposures
-        )
-        recorded_cmds.clear()
-        lane_end_x.clear()
-        await lh.print_loop(fname_e1)
-
-        scanline_cmds = [
-            cmd for cmd in recorded_cmds if lh._count_scanlines_in_command(cmd) > 0
-        ]
-        assert len(scanline_cmds) == lanes * facets_lane
-        expected_hp_4 = ulabext.calc_step_half_period(1.0 / exposures, scanline_ticks)
-        for line_idx, cmd in enumerate(scanline_cmds):
-            assert lh._count_scanlines_in_command(cmd) == exposures
-            headers = parse_scanline_headers(cmd)
-            assert len(headers) == exposures
-            expected_dir = 0 if ((line_idx // facets_lane) % 2 == 1) else 1
-            for direction, event_words, half_period in headers:
-                assert event_words == expected_event_words[line_idx]
-                assert direction == expected_dir
-                assert half_period == expected_hp_4
-        assert abs(lane_end_x[0] - (facets_lane * (1.0 / steps_mm_x))) < 1e-6
-
-        # 5. Verify e4_cor with GUI exposureperline=1 does NOT re-repeat 4x and advances 0.25 step/file line
-        monkeypatch.setitem(constants.CONFIG["defaultprint"], "exposureperline", 1)
-        recorded_cmds.clear()
-        lane_end_x.clear()
-        await lh.print_loop(fname_e4)
-        e4_headers = [
-            hdr for cmd in recorded_cmds for hdr in parse_scanline_headers(cmd)
-        ]
-        assert len(e4_headers) == lanes * facets_lane
-        assert [h[1] for h in e4_headers] == expected_event_words
-        assert all(h[2] == expected_hp_4 for h in e4_headers)
-        assert abs(lane_end_x[0] - (facets_lane * (0.25 / steps_mm_x))) < 1e-6
 
     asyncio.run(run())
 
@@ -711,27 +666,16 @@ def test_check_crash_loop_rtc_raises_in_safe_mode(monkeypatch):
 def test_print_loop_prep_without_suffix_and_invalid_override(monkeypatch):
     """Verify plain job names work and invalid GUI exposure overrides reset printing."""
     from control import constants
-    from control.laserhead.base import BaseLaserhead, _parse_job_suffix
-
-    assert _parse_job_suffix("job_e4_fcor.pat") == (4, True)
-    assert _parse_job_suffix("job_e4_lcor.pat") == (4, True)
-    assert _parse_job_suffix("job_e4_flcor.pat") == (4, True)
-    assert _parse_job_suffix("job_e4_cor.pat") == (4, True)
-    assert _parse_job_suffix("job_e1_nocor.pat") == (1, False)
+    from control.laserhead.base import BaseLaserhead
 
     lh = BaseLaserhead()
-    monkeypatch.setitem(constants.CONFIG["defaultprint"], "exposureperline", 2)
+    monkeypatch.setitem(constants.CONFIG["defaultprint"], "line_spacing_um", 5.0)
     monkeypatch.setitem(constants.CONFIG["defaultprint"], "singlefacet", False)
 
     ok = asyncio.run(lh.print_loop_prep("plain_job.pat"))
     assert ok is True
     assert lh.state["printing"] is True
-    assert lh.state["job"]["exposureperline"] == 2
-
-    invalid = asyncio.run(lh.print_loop_prep("job_e1_cor.pat"))
-    assert invalid is False
-    assert lh.state["printing"] is False  # pyrefly: ignore[unnecessary-comparison]
-    assert lh.state["error_message"] is not None
+    assert lh.state["job"]["line_spacing_um"] == 5.0
 
 
 def test_print_loop_aborts_on_sync_failure(tmp_path, monkeypatch):
@@ -740,13 +684,7 @@ def test_print_loop_aborts_on_sync_failure(tmp_path, monkeypatch):
     import zlib
 
     from control import constants
-    from control.laserhead.base import BaseLaserhead, _parse_job_suffix
-
-    assert _parse_job_suffix("job_e4_fcor.pat") == (4, True)
-    assert _parse_job_suffix("job_e4_lcor.pat") == (4, True)
-    assert _parse_job_suffix("job_e4_flcor.pat") == (4, True)
-    assert _parse_job_suffix("job_e4_cor.pat") == (4, True)
-    assert _parse_job_suffix("job_e1_nocor.pat") == (1, False)
+    from control.laserhead.base import BaseLaserhead
 
     lh = BaseLaserhead()
     bits_scanline = int(lh.cfg.get_optical_params()["bitsinscanline"])
@@ -765,7 +703,7 @@ def test_print_loop_aborts_on_sync_failure(tmp_path, monkeypatch):
     monkeypatch.setitem(constants.CONFIG["defaultprint"], "home_before_print", False)
     monkeypatch.setitem(constants.CONFIG["defaultprint"], "use_custom_start", False)
     monkeypatch.setitem(constants.CONFIG["defaultprint"], "singlefacet", False)
-    monkeypatch.setitem(constants.CONFIG["defaultprint"], "exposureperline", 1)
+    monkeypatch.setitem(constants.CONFIG["defaultprint"], "line_spacing_um", 10.0)
 
     async def fast_sleep(_delay):
         return None
@@ -2095,13 +2033,7 @@ def test_print_loop_realigns_facet_offset_every_lane(tmp_path, monkeypatch, capl
     import zlib
 
     from control import constants
-    from control.laserhead.base import BaseLaserhead, _parse_job_suffix
-
-    assert _parse_job_suffix("job_e4_fcor.pat") == (4, True)
-    assert _parse_job_suffix("job_e4_lcor.pat") == (4, True)
-    assert _parse_job_suffix("job_e4_flcor.pat") == (4, True)
-    assert _parse_job_suffix("job_e4_cor.pat") == (4, True)
-    assert _parse_job_suffix("job_e1_nocor.pat") == (1, False)
+    from control.laserhead.base import BaseLaserhead
 
     lh = BaseLaserhead()
 
@@ -2196,7 +2128,7 @@ def test_print_loop_realigns_facet_offset_every_lane(tmp_path, monkeypatch, capl
 
     # Case 1: 3-lane corrected pattern with offset_0=2 -> 2 alignment lines before EVERY lane
     monkeypatch.setitem(constants.CONFIG["defaultprint"], "singlefacet", False)
-    monkeypatch.setitem(constants.CONFIG["defaultprint"], "exposureperline", 1)
+    monkeypatch.setitem(constants.CONFIG["defaultprint"], "line_spacing_um", 10.0)
     caplog.clear()
     with caplog.at_level(logging.INFO, logger="control.laserhead.base"):
         asyncio.run(lh.print_loop(fname_multi))
@@ -2227,7 +2159,7 @@ def test_print_loop_realigns_facet_offset_every_lane(tmp_path, monkeypatch, capl
     # Case 2: singlefacet=True skips offset_0 alignment lines
     events_log.clear()
     monkeypatch.setitem(constants.CONFIG["defaultprint"], "singlefacet", True)
-    monkeypatch.setitem(constants.CONFIG["defaultprint"], "exposureperline", 1)
+    monkeypatch.setitem(constants.CONFIG["defaultprint"], "line_spacing_um", 10.0)
     asyncio.run(lh.print_loop(fname_single))
 
     align_calls = [ev for ev in events_log if ev[0] == "align_line"]
