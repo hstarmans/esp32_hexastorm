@@ -1313,7 +1313,6 @@ class BaseLaserhead:
                     await self.wait_fifo_empty(timeout=15.0)
                     if await self.handle_pausing_and_stopping():
                         return False
-                    z_moved = False
                     if "z_offset_mm" in ev and ev["z_offset_mm"] is not None:
                         target_z = start_z + float(ev["z_offset_mm"])
                         dz = target_z - float(self.wpos[2])
@@ -1321,11 +1320,18 @@ class BaseLaserhead:
                             logger.info(
                                 f"Sweep Z move: offset={ev['z_offset_mm']} mm (dz={dz:.4f} mm)"
                             )
+                            # End the active scanline burst so the FPGA accepts a move
+                            # instruction without tripping error / dropping sync.
+                            await self.write_line([])
+                            await self.wait_fifo_empty(timeout=15.0)
                             await self.gotopoint(
                                 [0, 0, dz], absolute=False, check_sensors=False
                             )
                             z_modified = True
-                            z_moved = True
+                            # last_scanline resets FPGA linecnt to 0; re-align facet 0.
+                            if offset_0 != 0 and not self.state["job"]["singlefacet"]:
+                                for _ in range(offset_0):
+                                    await self.write_events([], steps_line=0)
                     if "laserpower" in ev and ev["laserpower"] is not None:
                         new_power = int(ev["laserpower"])
                         if new_power != int(self.state["job"].get("laserpower", -1)):
@@ -1346,19 +1352,6 @@ class BaseLaserhead:
                         logger.info(
                             f"Sweep line_spacing change: {new_spacing_um:g} um (half_period={active_half_period})"
                         )
-                    if z_moved:
-                        await self.wait_fifo_empty(timeout=15.0)
-                        st = await self.fpga_state
-                        if not st.get("synchronized", True) or st.get("error", False):
-                            logger.warning(
-                                f"FPGA lost sync/error after sweep Z move (state={st}); re-synchronizing..."
-                            )
-                            await self.flush_buffer()
-                            await self.set_parsing(True)
-                            if not await self.synchronize(True):
-                                raise RuntimeError(
-                                    "Re-synchronization failed after sweep Z move"
-                                )
                     return True
 
                 try:
