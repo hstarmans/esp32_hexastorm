@@ -1308,7 +1308,12 @@ class BaseLaserhead:
 
                 async def _apply_sweep_event(ev):
                     nonlocal z_modified, active_line_spacing_um, active_half_period
-                    await self.wait_fifo_empty(timeout=60.0)
+                    if await self.handle_pausing_and_stopping():
+                        return False
+                    await self.wait_fifo_empty(timeout=15.0)
+                    if await self.handle_pausing_and_stopping():
+                        return False
+                    z_moved = False
                     if "z_offset_mm" in ev and ev["z_offset_mm"] is not None:
                         target_z = start_z + float(ev["z_offset_mm"])
                         dz = target_z - float(self.wpos[2])
@@ -1320,6 +1325,7 @@ class BaseLaserhead:
                                 [0, 0, dz], absolute=False, check_sensors=False
                             )
                             z_modified = True
+                            z_moved = True
                     if "laserpower" in ev and ev["laserpower"] is not None:
                         new_power = int(ev["laserpower"])
                         logger.info(f"Sweep laserpower change: {new_power}")
@@ -1339,6 +1345,20 @@ class BaseLaserhead:
                         logger.info(
                             f"Sweep line_spacing change: {new_spacing_um:g} um (half_period={active_half_period})"
                         )
+                    if z_moved:
+                        await self.wait_fifo_empty(timeout=15.0)
+                        st = await self.fpga_state
+                        if not st.get("synchronized", True) or st.get("error", False):
+                            logger.warning(
+                                f"FPGA lost sync/error after sweep Z move (state={st}); re-synchronizing..."
+                            )
+                            await self.flush_buffer()
+                            await self.set_parsing(True)
+                            if not await self.synchronize(True):
+                                raise RuntimeError(
+                                    "Re-synchronization failed after sweep Z move"
+                                )
+                    return True
 
                 try:
                     for lane in range(lanes):
@@ -1381,7 +1401,11 @@ class BaseLaserhead:
                                     sweep_idx < len(lane_sweep)
                                     and lane_sweep[sweep_idx][0] <= facet
                                 ):
-                                    await _apply_sweep_event(lane_sweep[sweep_idx][1])
+                                    if not await _apply_sweep_event(
+                                        lane_sweep[sweep_idx][1]
+                                    ):
+                                        cancelled = True
+                                        break
                                     sweep_idx += 1
                                 if facet % 1000 == 0:
                                     self._position[axis_idx] = lane_start_x + (
@@ -1436,7 +1460,11 @@ class BaseLaserhead:
                                     sweep_idx < len(lane_sweep)
                                     and lane_sweep[sweep_idx][0] <= facet
                                 ):
-                                    await _apply_sweep_event(lane_sweep[sweep_idx][1])
+                                    if not await _apply_sweep_event(
+                                        lane_sweep[sweep_idx][1]
+                                    ):
+                                        cancelled = True
+                                        break
                                     sweep_idx += 1
                                 if facet % 1000 == 0:
                                     self._position[axis_idx] = lane_start_x + (
