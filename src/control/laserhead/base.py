@@ -1328,9 +1328,10 @@ class BaseLaserhead:
                             z_moved = True
                     if "laserpower" in ev and ev["laserpower"] is not None:
                         new_power = int(ev["laserpower"])
-                        logger.info(f"Sweep laserpower change: {new_power}")
-                        self.laser_current = new_power
-                        self.state["job"]["laserpower"] = new_power
+                        if new_power != int(self.state["job"].get("laserpower", -1)):
+                            logger.info(f"Sweep laserpower change: {new_power}")
+                            self.laser_current = new_power
+                            self.state["job"]["laserpower"] = new_power
                     if "line_spacing_um" in ev and ev["line_spacing_um"] is not None:
                         new_spacing_um = float(ev["line_spacing_um"])
                         if new_spacing_um <= 0.0:
